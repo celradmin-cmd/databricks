@@ -51,8 +51,10 @@
 # MAGIC
 # MAGIC ## Secrets / access
 # MAGIC - API key: Databricks secret `secret_scope` / `secret_key` (sent as `Authorization: Bearer`).
-# MAGIC - S3: the cluster's instance profile, or `aws_secret_scope` holding
-# MAGIC   `aws_access_key_id` / `aws_secret_access_key`, with List/Get/Put on `bucket`.
+# MAGIC - S3: Unity Catalog **service credential** `aws_service_credential` (`celr-dev-images` /
+# MAGIC   `celr-prod-images`), backed by the IAM role in `celer-infra/frontend/databricks.tf`, which can
+# MAGIC   read/write `images/bottles/*` only. Works on serverless. Fallbacks: `aws_secret_scope` with
+# MAGIC   `aws_access_key_id` / `aws_secret_access_key`, or a cluster instance profile.
 
 # COMMAND ----------
 
@@ -67,7 +69,8 @@ dbutils.widgets.dropdown("whiskey_scope", "bourbon", ["bourbon", "all_whiskey"],
 dbutils.widgets.text("bucket", "celr-dev-web-bottle-images-652816804147", "Image S3 bucket (prod: celr-prod-web-bottle-images-652816804147)")
 dbutils.widgets.text("cdn_base", "https://dev.thecelr.com", "Public base URL that serves /images/* (prod: https://thecelr.com)")
 dbutils.widgets.text("aws_region", "us-east-1", "AWS region of the bucket")
-dbutils.widgets.text("aws_secret_scope", "", "Secret scope with AWS keys (blank = instance profile)")
+dbutils.widgets.text("aws_service_credential", "celr-dev-images", "UC service credential for the bucket (prod: celr-prod-images)")
+dbutils.widgets.text("aws_secret_scope", "", "Fallback: secret scope with AWS keys (used only if no service credential)")
 dbutils.widgets.text("image_workers", "8", "Parallel image downloads")
 dbutils.widgets.dropdown("download_images", "true", ["true", "false"], "Download images to S3?")
 dbutils.widgets.dropdown("overwrite_images", "false", ["true", "false"], "Re-download images already in the manifest?")
@@ -83,6 +86,7 @@ WHISKEY_SCOPE  = dbutils.widgets.get("whiskey_scope")
 BUCKET         = dbutils.widgets.get("bucket").strip()
 CDN_BASE       = dbutils.widgets.get("cdn_base").rstrip("/")
 REGION         = dbutils.widgets.get("aws_region")
+AWS_CREDENTIAL = dbutils.widgets.get("aws_service_credential").strip()
 AWS_SCOPE      = dbutils.widgets.get("aws_secret_scope").strip()
 IMAGE_WORKERS  = int(dbutils.widgets.get("image_workers"))
 DOWNLOAD_IMGS  = dbutils.widgets.get("download_images") == "true"
@@ -514,15 +518,22 @@ print(f"{len(manifest)} product images, {len({m['source_url'] for m in manifest}
 if DRY_RUN or not DOWNLOAD_IMGS:
     print("skipping image download (dry_run or download_images=false)")
 else:
-    s3 = (boto3.client("s3", region_name=REGION,
-                       aws_access_key_id=dbutils.secrets.get(AWS_SCOPE, "aws_access_key_id"),
-                       aws_secret_access_key=dbutils.secrets.get(AWS_SCOPE, "aws_secret_access_key"))
-          if AWS_SCOPE else boto3.client("s3", region_name=REGION))
+    if AWS_CREDENTIAL:   # Unity Catalog service credential (works on serverless)
+        s3 = boto3.Session(botocore_session=dbutils.credentials.getServiceCredentialsProvider(AWS_CREDENTIAL),
+                           region_name=REGION).client("s3")
+    elif AWS_SCOPE:
+        s3 = boto3.client("s3", region_name=REGION,
+                          aws_access_key_id=dbutils.secrets.get(AWS_SCOPE, "aws_access_key_id"),
+                          aws_secret_access_key=dbutils.secrets.get(AWS_SCOPE, "aws_secret_access_key"))
+    else:                # cluster instance profile / default chain
+        s3 = boto3.client("s3", region_name=REGION)
     try:
         s3.list_objects_v2(Bucket=BUCKET, Prefix="images/bottles/", MaxKeys=1)
     except (NoCredentialsError, ClientError) as e:
-        raise SystemExit(f"S3 preflight failed for {BUCKET}: {e}. Attach an instance profile with "
-                         "s3:ListBucket/GetObject/PutObject or set aws_secret_scope.")
+        raise SystemExit(f"S3 preflight failed for {BUCKET} (credential={AWS_CREDENTIAL or AWS_SCOPE or 'default'}): "
+                         f"{e}. Create the UC service credential '{AWS_CREDENTIAL}' from the IAM role in "
+                         "celer-infra/frontend/databricks.tf (output databricks_images_role_arn), and grant "
+                         "yourself ACCESS on it.")
 
     done = {}
     if not OVERWRITE_IMGS and spark.catalog.tableExists(MANIFEST_TABLE):
