@@ -9,6 +9,7 @@ All Things Celr databricks.
 | `00_celr_odds_config.py` | The odds curve. `%run` by everything else. Self-tests on every run. |
 | `ingestion/load_kindred_bottles_to_bronze.py` | Loads the real Kindred bottle CSV (from a UC volume) into `bronze.kindred_bottles_raw` and merges it into `bronze.bourbon_inventory` / `agave_inventory`. Replaces the mock generators. |
 | `ingestion/scrape_bottle_images.py` | Finds each Kindred bottle's photo on its brand site, saves it to the `bronze.bottle_images` volume, and records it in `bronze.bottle_image_manifest`. Fix misses via `bronze.bottle_image_overrides`. |
+| `ingestion/load_passion_spirits_inventory.py` | Pulls the Passion Spirits Store Inventory API into `bronze.passion_spirits_{bourbon,agave,wine}` (every field + `raw_json`), copies all bottle images to the app's image bucket (defaults to **dev**: `dev_celr` + dev bucket) (`images/bottles/<spirit>/<sha256>`), detects transparent/white backgrounds, and sets each bottle's `primary_image_*`. API key in secret `passion-spirits/store-inventory-key`. |
 | `mock_data_generator/generate_*_bottles.py` | *(superseded by the Kindred loader)* Creates synthetic bottle inventory in bronze. |
 | `01_classify_and_enrich.py` | bronze → gold: assigns tiers/bands, LLM rarity + description. |
 | `02_build_bourbon_app_floor_weighted.py` / `03_..._agave_...` | gold → `app.*_weighted`: builds a floor from scratch. |
