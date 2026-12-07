@@ -34,6 +34,10 @@
 # MAGIC whether it is available now, so a bottle that sells out is updated rather than lost.
 # MAGIC Products that drop out of the feed are kept with `is_active = false`.
 # MAGIC
+# MAGIC Each run also appends one row per SKU to `passion_spirits_snapshots` (price, stock,
+# MAGIC content hash). The product tables hold only the current price; the snapshots are the
+# MAGIC price history that `build_passion_spirits_silver_gold.py` turns into value history.
+# MAGIC
 # MAGIC ## Images
 # MAGIC Every image (thumbnail, lifestyle, gallery) is downloaded once and stored under the
 # MAGIC app's content-addressed path `images/bottles/<spirit>/<sha256>.<ext>`, served by
@@ -427,6 +431,11 @@ PRODUCT_SCHEMA = Tt.StructType([Tt.StructField(n, t) for n, t in [
     ("gallery", Tt.ArrayType(GAL_STRUCT)), ("gallery_count", L),
     ("raw_json", S), ("content_hash", S), ("pulled_at", TS), ("last_seen_run", S),
 ]])
+SNAPSHOT_TABLE = T("snapshots")
+SNAPSHOT_SCHEMA = Tt.StructType([Tt.StructField(n, t) for n, t in [
+    ("run_id", S), ("pulled_at", TS), ("sku", S), ("spirit", S), ("price_min", D), ("price_max", D),
+    ("inventory_quantity", L), ("is_in_stock", B), ("is_orderable", B), ("content_hash", S),
+]])
 EXTRA_COLS = """first_seen_at TIMESTAMP, last_changed_at TIMESTAMP, is_active BOOLEAN,
   primary_image_url STRING, primary_image_s3_key STRING, primary_image_source_url STRING,
   primary_image_background STRING, primary_image_updated_at TIMESTAMP"""
@@ -470,6 +479,14 @@ else:
     spark.createDataFrame(categories).write.mode("overwrite").option("overwriteSchema", "true") \
         .saveAsTable(CATEGORY_TABLE)
     print(f"wrote {len(categories)} categories to {CATEGORY_TABLE}")
+    # Append-only price/stock snapshot, one row per SKU per run. The product tables above are
+    # current state (MERGE overwrites price), so this is the only record of how a price moved.
+    # silver.bottle_price_history is built from it (build_passion_spirits_silver_gold.py).
+    snap = [(RUN_ID, x["pulled_at"], x["sku"], x["spirit"], x["price_min"], x["price_max"],
+             x["inventory_quantity"], x["is_in_stock"], x["is_orderable"], x["content_hash"])
+            for r in rows.values() for x in r if x["sku"]]
+    spark.createDataFrame(snap, SNAPSHOT_SCHEMA).write.mode("append").saveAsTable(SNAPSHOT_TABLE)
+    print(f"appended {len(snap)} rows to {SNAPSHOT_TABLE}")
 
 # COMMAND ----------
 
