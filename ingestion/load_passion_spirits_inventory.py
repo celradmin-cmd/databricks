@@ -44,7 +44,9 @@
 # MAGIC CloudFront at `<cdn_base>/images/…`. Each image's background is measured from its
 # MAGIC border pixels: `transparent`, `white` or `photo`. The bottle's `primary_image_*` is the
 # MAGIC best cutout: transparent first (usually the thumbnail), then white, then the
-# MAGIC thumbnail as-is. (Sample check 2026-12-04: the thumbnail was a transparent PNG in every
+# MAGIC thumbnail as-is. A cutout counts only if its silhouette is just the bottle (`bottle_only`):
+# MAGIC some thumbnails are transparent but carry a promo badge or celebrity inset (e.g. Heaven's
+# MAGIC Door 10), so a clean gallery cutout wins over them. (Sample check 2026-12-04: the thumbnail was a transparent PNG in every
 # MAGIC product; the last gallery image is a cutout for some products but a lifestyle photo
 # MAGIC for others, so position alone is not trusted.)
 # MAGIC
@@ -297,11 +299,14 @@ def image_entries(row):
 
 
 def pick_primary(images):
-    """Best cutout of one product: transparent > white > the thumbnail as-is."""
+    """Best cutout of one product: just-the-bottle transparent > just-the-bottle white > a cutout
+    with something else in it (badge, inset photo, second bottle) > the thumbnail as-is."""
     ok = [i for i in images if i.get("status") == "ok"]
     def rank(i):
         bg = {"transparent": 0, "white": 1}.get(i.get("background"), 2)
-        # Within a background class: thumbnail first, then (per supplier convention) the last gallery image.
+        if bg < 2 and i.get("bottle_only") is False:
+            bg += 2   # still a cutout, but only if no clean one exists
+        # Within a class: thumbnail first, then (per supplier convention) the last gallery image.
         return (bg, not i.get("is_thumbnail"), not i.get("is_last_in_gallery"), i.get("gallery_position") or 0)
     ok.sort(key=rank)
     if ok and (ok[0].get("background") in ("transparent", "white") or ok[0].get("is_thumbnail")):
@@ -500,6 +505,8 @@ import boto3
 from botocore.exceptions import ClientError, NoCredentialsError
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from PIL import Image
+import numpy as np
+from scipy import ndimage
 
 EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
 
@@ -521,8 +528,44 @@ def analyse(data):
     # Cutouts often touch the frame edge (a bottle neck or base), so 80% clean border is enough;
     # lifestyle photos score near 0 (sample: 0.0–0.002).
     bg = "transparent" if has_alpha and transp >= 0.8 else "white" if white >= 0.8 else "photo"
+    bottle_only, symmetry, objects = shape_check(im, bg)
     return {"width": w, "height": h, "has_transparency": has_alpha, "border_transparent_ratio": round(transp, 3),
-            "border_white_ratio": round(white, 3), "background": bg}
+            "border_white_ratio": round(white, 3), "background": bg,
+            "bottle_only": bottle_only, "silhouette_symmetry": symmetry, "silhouette_objects": objects}
+
+
+def shape_check(im, background):
+    """Is this cutout just one bottle? Some supplier cutouts carry a promo badge or a celebrity
+    inset next to the bottle; the edges are still clean, so only the silhouette shows it.
+    A lone bottle is a near mirror image around its body's axis (sample: 0.93+); a badge hanging
+    off one side drops that sharply (Heaven's Door 10 'celebrity brand' badge: 0.58).
+    Returns (bottle_only, symmetry, objects); all None for photos."""
+    a = np.asarray(im)
+    if background == "transparent":
+        mask = a[..., 3] >= 128
+    elif background == "white":
+        mask = (a[..., 3] >= 128) & (a[..., :3].min(axis=2) < 235)
+    else:
+        return None, None, None
+    mask = ndimage.binary_fill_holes(ndimage.binary_closing(mask, iterations=2))
+    lab, n = ndimage.label(mask)
+    if n == 0:
+        return False, 0.0, 0
+    sizes = ndimage.sum(mask, lab, range(1, n + 1))
+    keep = [i + 1 for i, sz in enumerate(sizes) if sz >= 0.05 * sizes.max()]   # ignore specks
+    mask = np.isin(lab, keep)
+    ys = np.nonzero(mask)[0]
+    top, bottom = int(ys.min()), int(ys.max())
+    # Mirror axis from the lower half, where the bottle's body is.
+    centres = [(r.min() + r.max()) / 2 for r in (np.flatnonzero(mask[y]) for y in range((top + bottom) // 2, bottom + 1))
+               if r.size]
+    axis = float(np.median(centres))
+    cols = np.round(2 * axis - np.arange(mask.shape[1])).astype(int)
+    inside = (cols >= 0) & (cols < mask.shape[1])
+    mirrored = np.zeros_like(mask)
+    mirrored[:, inside] = mask[:, cols[inside]]
+    sym = float((mask & mirrored).sum() / (mask | mirrored).sum())
+    return bool(len(keep) == 1 and sym >= 0.85), round(sym, 3), len(keep)
 
 
 manifest = []
@@ -552,16 +595,29 @@ else:
                          "celer-infra/frontend/databricks.tf (output databricks_images_role_arn), and grant "
                          "yourself ACCESS on it.")
 
+    SHAPE_COLS = ["bottle_only", "silhouette_symmetry", "silhouette_objects"]
     done = {}
     if not OVERWRITE_IMGS and spark.catalog.tableExists(MANIFEST_TABLE):
-        for r in spark.table(MANIFEST_TABLE).where("status = 'ok'").select(
-                "source_url", "s3_key", "cdn_url", "sha256", "content_type", "bytes", "width", "height",
-                "has_transparency", "border_transparent_ratio", "border_white_ratio", "background").collect():
+        prev = spark.table(MANIFEST_TABLE)
+        cols = ["source_url", "s3_key", "cdn_url", "sha256", "content_type", "bytes", "width", "height",
+                "has_transparency", "border_transparent_ratio", "border_white_ratio", "background"]
+        cols += [c for c in SHAPE_COLS if c in prev.columns]
+        for r in prev.where("status = 'ok'").select(*cols).collect():
             done[r["source_url"]] = r.asDict()
 
     def fetch(url, spirit):
-        if url in done:
-            return url, {**done[url], "status": "ok", "error": None}
+        prev = done.get(url)
+        if prev and (prev.get("background") == "photo" or prev.get("bottle_only") is not None):
+            return url, {**prev, "status": "ok", "error": None}
+        if prev:
+            # Stored before the shape check existed: re-read it once to classify, no re-upload.
+            try:
+                resp = requests.get(url, timeout=60)
+                resp.raise_for_status()
+                info = analyse(resp.content)
+                return url, {**prev, **{c: info[c] for c in SHAPE_COLS}, "status": "ok", "error": None}
+            except Exception:
+                return url, {**prev, "status": "ok", "error": None}
         try:
             resp = requests.get(url, timeout=60)
             resp.raise_for_status()
@@ -594,14 +650,17 @@ else:
         m.update(results[m["source_url"]], downloaded_at=now)
     ok = sum(1 for r in results.values() if r["status"] == "ok")
     print(f"images ok={ok} failed={len(results) - ok}; backgrounds: "
-          f"{Counter(r.get('background') for r in results.values() if r['status'] == 'ok')}")
+          f"{Counter(r.get('background') for r in results.values() if r['status'] == 'ok')}; "
+          f"cutouts with extras (badge/inset/second object): "
+          f"{sum(1 for r in results.values() if r.get('bottle_only') is False)}")
 
     MANIFEST_SCHEMA = Tt.StructType([Tt.StructField(n, t) for n, t in [
         ("sku", S), ("spirit", S), ("source_url", S), ("alt_text", S), ("gallery_position", L),
         ("is_thumbnail", B), ("is_lifestyle", B), ("is_last_in_gallery", B), ("status", S), ("error", S),
         ("s3_key", S), ("cdn_url", S), ("sha256", S), ("content_type", S), ("bytes", L), ("width", L),
         ("height", L), ("has_transparency", B), ("border_transparent_ratio", D), ("border_white_ratio", D),
-        ("background", S), ("downloaded_at", TS)]])
+        ("background", S), ("bottle_only", B), ("silhouette_symmetry", D), ("silhouette_objects", L),
+        ("downloaded_at", TS)]])
     mdf = spark.createDataFrame([{f.name: m.get(f.name) for f in MANIFEST_SCHEMA.fields} for m in manifest],
                                 MANIFEST_SCHEMA)
     mdf.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(MANIFEST_TABLE)
