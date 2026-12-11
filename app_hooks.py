@@ -30,13 +30,16 @@ def post_app_hook(app_url, hook, timeout=300):
     """POST {app_url}/api/public/hooks/{hook}. Returns a dict with at least `ok`;
     never raises, so the caller decides whether a failed sync fails the run."""
     url = f"{app_url.rstrip('/')}/api/public/hooks/{hook}"
+    headers = _hook_headers()
     try:
-        r = requests.post(url, headers=_hook_headers(), timeout=timeout)
+        r = requests.post(url, headers=headers, timeout=timeout)
         out = r.json() if r.headers.get("Content-Type", "").startswith("application/json") else {"ok": r.ok}
         out["http_status"] = r.status_code
         if r.status_code == 401:
             out["ok"] = False
-            out["error"] = "401 Unauthorized — the hook secret in Databricks doesn't match the app's HOOKS_SECRET"
+            out["error"] = ("401 Unauthorized — the hook secret in Databricks doesn't match the app's HOOKS_SECRET"
+                            if headers else
+                            "401 Unauthorized — no hook secret stored in Databricks (hooks_secret_scope / hooks_secret_key)")
         return out
     except Exception as e:
         return {"ok": False, "error": str(e)}
