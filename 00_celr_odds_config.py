@@ -408,8 +408,9 @@ def target_prob(band_idx, tier=None, spirit=None):
 PULLS_PER_TIER_PER_DAY = 100
 
 # Share of pulls that take the bottle off the floor (shipped or vaulted). The other
-# 90-95% are bought back and the bottle stays on the floor. High end of 5-10%.
-SHIP_RATE = 0.10
+# 95% are bought back and the bottle stays on the floor. Low end of 5-10% (Dec 2026;
+# was 0.10). If more than 5% ship, cells empty faster: raise this and re-run 05.
+SHIP_RATE = 0.05
 
 # Days of departures a cell should be able to absorb before a restock lands.
 RESTOCK_DAYS = 7
