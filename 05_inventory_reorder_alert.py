@@ -133,9 +133,9 @@ def reserve_coverage(gold_table):
     missing = [c for c in ("ever_placed", "app_status") if c not in g.columns]
     if missing:
         raise ValueError(
-            f"{gold_table} is missing {missing}. Run 04_sync_collection_from_unicorn.py "
-            f"Part 2 first — without the ledger every bottle looks like fresh stock and "
-            f"this alert would under-report."
+            f"{gold_table} is missing {missing}. Run 01_classify_and_enrich.py first: it "
+            f"carries the ledger forward — without it every bottle looks like fresh stock "
+            f"and this alert would under-report."
         )
     reserve = (g
         .where(~F.coalesce(F.col("ever_placed"), F.lit(False)))
@@ -149,6 +149,32 @@ def reserve_coverage(gold_table):
         .groupBy("tier", "band_idx").count()
         .collect())
     return n_total, {(int(r["tier"]), int(r["band_idx"])): int(r["count"]) for r in rows}
+
+
+def floor_census(spirit):
+    """{(tier, band): bottles on the live floor in this cell}, from the floor's slot
+    columns (<slot>_tier / <slot>_band / <slot>_weight) — the placements the floor
+    builder wrote and the app draws from. One row is one unit; a unit placed in
+    several tiers counts once in each of its cells. A zero-weight slot is not drawn,
+    so it doesn't count."""
+    floor_table = FLOORS[spirit]
+    if not spark.catalog.tableExists(floor_table):
+        print(f"{floor_table} does not exist: every {spirit} cell counts as empty.")
+        return {}
+    f = spark.table(floor_table)
+    slots = [s for s in SLOT_NAMES if f"{s}_tier" in f.columns]
+    rows = (f
+        .select(F.explode(F.array(*[
+            F.struct(F.col(f"{s}_tier").cast("int").alias("tier"),
+                     F.col(f"{s}_band").cast("int").alias("band_idx"),
+                     F.col(f"{s}_weight").alias("weight"))
+            for s in slots])).alias("p"))
+        .where(F.col("p.tier").isNotNull() & F.col("p.band_idx").isNotNull()
+               & (F.coalesce(F.col("p.weight"), F.lit(0)) > 0))
+        .groupBy(F.col("p.tier").alias("tier"), F.col("p.band_idx").alias("band_idx")).count()
+        .collect())
+    # <slot>_band is the 0-based band index, the same one ODDS_CURVE uses.
+    return {(int(r["tier"]), int(r["band_idx"])): int(r["count"]) for r in rows}
 
 
 # COMMAND ----------
