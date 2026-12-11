@@ -12,6 +12,7 @@
 # MAGIC | `bronze.passion_spirits_bourbon` | one row per SKU in a bourbon category |
 # MAGIC | `bronze.passion_spirits_agave` | one row per SKU in a tequila / mezcal / agave category |
 # MAGIC | `bronze.passion_spirits_wine` | one row per SKU in a wine category |
+# MAGIC | `bronze.passion_spirits_whiskey` | one row per SKU in any other whiskey category (scotch, single malt, …; not moonshine). For sizing only: nothing downstream reads it |
 # MAGIC | `bronze.passion_spirits_categories` | every category seen, with product counts and which table it feeds |
 # MAGIC | `bronze.passion_spirits_image_manifest` | one row per product image: S3 key, size, detected background |
 # MAGIC
@@ -100,7 +101,9 @@ OVERWRITE_IMGS = dbutils.widgets.get("overwrite_images") == "true"
 DRY_RUN        = dbutils.widgets.get("dry_run") == "true"
 
 T = lambda name: f"{CATALOG}.{BRONZE}.passion_spirits_{name}"
-SPIRIT_TABLES  = {s: T(s) for s in ("bourbon", "agave", "wine")}
+# `whiskey` holds non-bourbon whiskey (scotch, single malt, rye, ...) for sizing only:
+# build_passion_spirits_silver_gold.py doesn't read it, so it never reaches the app.
+SPIRIT_TABLES  = {s: T(s) for s in ("bourbon", "agave", "wine", "whiskey")}
 CATEGORY_TABLE = T("categories")
 MANIFEST_TABLE = T("image_manifest")
 ENDPOINT       = f"{API_BASE}/api/products/external/store-inventory"
@@ -121,7 +124,8 @@ import hashlib, html, json, re
 
 AGAVE_WORDS = {"tequila", "mezcal", "agave", "sotol", "raicilla", "bacanora"}
 WINE_ROOTS  = {"wine", "wines"}
-SPIRIT_PRIORITY = ("agave", "bourbon", "wine")  # if a product matches several
+SPIRIT_PRIORITY = ("agave", "bourbon", "wine", "whiskey")  # if a product matches several
+WHISKEY_EXCLUDE = {"moonshine"}  # whiskey subcategories not loaded at all
 
 
 def _segments(slug):
@@ -139,8 +143,9 @@ def classify(categories, whiskey_scope="bourbon"):
         path = "/".join(segs)
         if path == "spirits/whiskey/bourbon" or path.startswith("spirits/whiskey/bourbon/"):
             hits.add("bourbon")
-        elif whiskey_scope == "all_whiskey" and segs[:2] == ["spirits", "whiskey"] and len(segs) > 2:
-            hits.add("bourbon")
+        elif (segs[:2] == ["spirits", "whiskey"] and len(segs) > 2
+              and not any(x in WHISKEY_EXCLUDE for x in segs[2:])):
+            hits.add("bourbon" if whiskey_scope == "all_whiskey" else "whiskey")
         if any(any(w in s for w in AGAVE_WORDS) for s in segs) or name in AGAVE_WORDS:
             hits.add("agave")
         if (segs and segs[0] in WINE_ROOTS) or name in WINE_ROOTS:
