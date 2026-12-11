@@ -259,7 +259,10 @@ def load_reserve_pool(gold_table):
         .where(~F.coalesce(F.col("ever_placed"), F.lit(False)))
         .where(F.col("app_status") != "retired")
         .where(F.col("retail_value").isNotNull())
-        .select("bottle_serial", "name", "distillery", "description", "rarity",
+        .where(F.coalesce(F.col("is_orderable"), F.lit(True)) if "is_orderable" in g.columns else F.lit(True))
+        .select("bottle_serial",
+                (F.col("sku") if "sku" in g.columns else F.col("bottle_serial")).alias("sku"),
+                "name", "distillery", "description", "rarity",
                 F.col("retail_value").cast("double").alias("retail_value"), "image_url"))
 
     n = pool_df.count()
@@ -312,6 +315,55 @@ def find_departures(spirit):
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC ## Pass A0 · Keep the floor in step with the Passion Spirits catalog
+# MAGIC A floor unit whose bottle is no longer orderable can't be shipped, so it comes
+# MAGIC off the floor and is replaced like a departure (log key `stale:<id>`). Every
+# MAGIC other unit takes its current price, name and image from gold, so pass B re-files
+# MAGIC it at today's value.
+
+# COMMAND ----------
+
+def sync_floor_with_catalog(spirit):
+    cfg = SPIRITS[spirit]
+    g = spark.table(cfg["gold"])
+    if not {"sku", "is_orderable"} <= set(g.columns):
+        print("  [info] gold has no Passion Spirits columns yet (run 01): floor not refreshed.")
+        return []
+    floor = spark.table(cfg["floor"])
+    if "sku" not in floor.columns:   # floor built before the Passion Spirits cutover
+        floor = floor.withColumn("sku", F.lit(None).cast("string"))
+    cur = g.select(F.col("bottle_serial").alias("id"), F.col("sku").alias("_sku"),
+                   F.col("name").alias("_name"), F.col("image_url").alias("_img"),
+                   F.col("retail_value").alias("_rv"), "is_orderable")
+    joined = floor.join(cur, "id", "left")
+    stale = (joined
+        .where(~F.coalesce(F.col("is_orderable"), F.lit(False)) & (F.coalesce(F.col("rarity"), F.lit("")) != "placeholder"))
+        .select("id", F.col("retail_value").cast("double").alias("rv")).collect())
+    stale_ids = [r["id"] for r in stale]
+    print(f"  {len(stale_ids)} floor units are no longer orderable (or not in gold) — pulling them.")
+    already = {r["rip_id"] for r in spark.table(LOG_TBL).where(F.col("spirit") == spirit)
+                                       .select("rip_id").collect()}
+    deps = [{"rip_id": f"stale:{r['id']}", "departed_bottle_id": r["id"],
+             "departed_retail_value": r["rv"], "decided_at": None}
+            for r in stale if f"stale:{r['id']}" not in already]
+    if DRY_RUN:
+        return deps
+    refreshed = (joined.where(~F.col("id").isin(stale_ids) if stale_ids else F.lit(True))
+        .withColumn("sku", F.coalesce(F.col("_sku"), F.col("sku")))
+        .withColumn("name", F.coalesce(F.col("_name"), F.col("name")))
+        .withColumn("image_url", F.coalesce(F.col("_img"), F.col("image_url")))
+        .withColumn("retail_value", F.coalesce(F.round(F.col("_rv")).cast("bigint"),
+                                               F.col("retail_value").cast("bigint")))
+        .drop("_sku", "_name", "_img", "_rv", "is_orderable"))
+    refreshed.cache()
+    refreshed.count()
+    refreshed.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(cfg["floor"])
+    refreshed.unpersist()
+    return deps
+
+# COMMAND ----------
+
+# MAGIC %md
 # MAGIC ## Pass B · Recompute every weight on the floor
 # MAGIC Not limited to the cells this run touched. Weights drift whenever the app
 # MAGIC deletes a row, which happens continuously and outside this notebook, so the
@@ -338,6 +390,7 @@ def compute_floor_weights(floor_df, spirit):
     for name in SLOT_NAMES:
         parts.append(floor_df.select(
             F.col("id"), F.lit(name).alias("slot"),
+            (F.coalesce(F.col("sku"), F.col("id")) if "sku" in floor_df.columns else F.col("id")).alias("sku"),
             F.col("retail_value").cast("double").alias("retail_value"),
             F.col(f"{name}_tier").alias("tier"),
             F.col(f"{name}_band").alias("band_idx"),
@@ -356,11 +409,12 @@ def compute_floor_weights(floor_df, spirit):
         key = (int(r["tier"]), int(r["band_idx"]))
         cells.setdefault(key, []).append(r)
 
+    # Per bottle (SKU), split across its units — see sku_cell_weights in 00.
     weights = {}
     for (tier, band), rows in cells.items():
-        multiples = [(r["retail_value"] or 0.0) / TIER_PRICE[tier] for r in rows]
-        for r, w in zip(rows, cell_weights(band, multiples, prob=target_prob(band, tier, spirit))):
-            weights[(r["id"], r["slot"])] = w
+        items = [((r["id"], r["slot"]), r["sku"], (r["retail_value"] or 0.0) / TIER_PRICE[tier])
+                 for r in rows]
+        weights.update(sku_cell_weights(band, items, prob=target_prob(band, tier, spirit)))
     return weights
 
 
@@ -518,7 +572,7 @@ LOG_SCHEMA = ("rip_id string, spirit string, departed_bottle_id string, "
               "replacement_retail_value double, match_quality string, "
               "replaced_at timestamp, note string")
 
-FLOOR_BASE_COLS = ["id", "name", "distillery", "description", "rarity",
+FLOOR_BASE_COLS = ["id", "sku", "name", "distillery", "description", "rarity",
                    "retail_value", "image_url", "created_at"]
 
 all_gaps = []
@@ -535,6 +589,10 @@ for spirit in TARGETS:
 
     departures = find_departures(spirit)
     print(f"Departures needing replacement: {len(departures)}")
+
+    # Bottles Passion Spirits stopped selling come off the floor, and are replaced
+    # like a shipped bottle. Prices, names and images are refreshed from gold.
+    departures += sync_floor_with_catalog(spirit)
 
     # ---- Pass A ---------------------------------------------------------------
     new_rows, log_rows = [], []
@@ -563,6 +621,7 @@ for spirit in TARGETS:
 
         row = {
             "id": pick["bottle_serial"],
+            "sku": pick["sku"],
             "name": pick["name"],
             "distillery": pick["distillery"],
             "description": pick["description"],
@@ -592,12 +651,12 @@ for spirit in TARGETS:
         add_df = spark.createDataFrame(
             [tuple(r.get(c) for c in ordered) for r in new_rows],
             ", ".join(
-                [f"{c} string" for c in ("id", "name", "distillery", "description", "rarity")]
+                [f"{c} string" for c in ("id", "sku", "name", "distillery", "description", "rarity")]
                 + ["retail_value bigint", "image_url string", "created_at timestamp"]
                 + [f"{c} int" for c in slot_cols]
             ),
         )
-        add_df.write.mode("append").saveAsTable(cfg["floor"])
+        add_df.write.mode("append").option("mergeSchema", "true").saveAsTable(cfg["floor"])
         print(f"Appended {len(new_rows)} replacement bottles to {cfg['floor']}.")
 
         # Spend them in the ledger in the same run. If this fails the bottles are on

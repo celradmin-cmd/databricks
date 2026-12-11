@@ -56,10 +56,12 @@ from pyspark.sql import functions as F
 from pyspark.sql.types import IntegerType
 
 # ============================== CONFIG =======================================
-SOURCE_TABLE = "prod_celr.gold.agave_catalog"   # one row per physical bottle in this shipment
-TARGET_TABLE = "prod_celr.app.agave_weighted"   # new table; cut the app over once verified
-BOTTLES_EXPECTED = 1000          # sanity check only — the real count comes from SOURCE_TABLE
-DRY_RUN = True                    # report only; set False to write
+dbutils.widgets.text("catalog", "dev_celr", "Unity Catalog (dev_celr / prod_celr)")
+dbutils.widgets.dropdown("dry_run", "true", ["true", "false"], "Dry run (report only, no writes)")
+_CATALOG = dbutils.widgets.get("catalog")
+SOURCE_TABLE = f"{_CATALOG}.gold.agave_catalog"   # one row per unit of a Passion Spirits bottle (01)
+TARGET_TABLE = f"{_CATALOG}.app.agave_weighted"
+DRY_RUN = dbutils.widgets.get("dry_run") == "true"
 WRITE_MODE = "overwrite"          # overwrite = full floor rebuild (replaces all rows)
 FILL_GAP_PLACEHOLDERS = True      # inject a single flagged row for any empty (tier, band) cell
 # True  = bottles currently on the floor stay eligible, so a rebuild keeps them and
@@ -138,11 +140,16 @@ else:
           "guarantee it won't re-use a bottle that has already appeared on the app. "
           "Run sync_collection_from_unicorn.py's Part 2 first.")
 
-n_bottles = cat.count()
-print(f"Source catalog: {n_bottles} physical bottles (expected ~{BOTTLES_EXPECTED}).")
-if abs(n_bottles - BOTTLES_EXPECTED) > 0.1 * BOTTLES_EXPECTED:
-    print(f"!! Catalog count is off from BOTTLES_EXPECTED by more than 10% — "
-          f"confirm {SOURCE_TABLE} reflects the current shipment before proceeding.")
+# Only bottles Passion Spirits can sell right now. A placed unit whose SKU stopped
+# being orderable is carried in gold for the ledger, never put on a floor.
+if "is_orderable" in cat.columns:
+    cat = cat.where(F.coalesce(F.col("is_orderable"), F.lit(False)))
+if "sku" not in cat.columns:
+    raise ValueError(f"{SOURCE_TABLE} has no sku column: re-run 01_classify_and_enrich.py, "
+                     f"which builds it from the Passion Spirits catalog.")
+n_units = cat.count()
+n_skus = cat.select("sku").distinct().count()
+print(f"Source catalog: {n_units} units of {n_skus} orderable bottles in {SOURCE_TABLE}.")
 
 # Precondition: catalog must already carry eligible_tiers (from 00_celr_odds_config
 # via 01_classify_and_enrich), sorted closest-to-par first.
@@ -193,19 +200,22 @@ assert n_overflow == 0, (
 
 cell_counts = placements.groupBy("tier", "band_idx").agg(F.count(F.lit(1)).alias("n"))
 
+# Weight per bottle (SKU), split across its units: see sku_cell_weights in 00.
 _valued = (placements
-    .join(cat.select("bottle_serial", F.col("retail_value").cast("double").alias("retail_value")),
+    .join(cat.select("bottle_serial", "sku",
+                     F.col("retail_value").cast("double").alias("retail_value")),
           "bottle_serial")
-    .select("bottle_serial", "slot_idx", "tier", "band_idx", "retail_value")
+    .select("bottle_serial", "sku", "slot_idx", "tier", "band_idx", "retail_value")
     .collect())
 _cells = {}
 for r in _valued:
     _cells.setdefault((int(r["tier"]), int(r["band_idx"])), []).append(r)
 _weight_rows = []
 for (t, b), rows in _cells.items():
-    for r, w in zip(rows, cell_weights(b, [r["retail_value"] / TIER_PRICE[t] for r in rows],
-                                       prob=target_prob(b, t, "agave"))):
-        _weight_rows.append((r["bottle_serial"], int(r["slot_idx"]), w))
+    items = [((r["bottle_serial"], int(r["slot_idx"])), r["sku"], r["retail_value"] / TIER_PRICE[t])
+             for r in rows]
+    for (serial, slot_idx), w in sku_cell_weights(b, items, prob=target_prob(b, t, "agave")).items():
+        _weight_rows.append((serial, slot_idx, w))
 _weights = spark.createDataFrame(_weight_rows, "bottle_serial string, slot_idx int, weight int")
 
 placements_w = placements.join(_weights, ["bottle_serial", "slot_idx"])
@@ -216,7 +226,7 @@ placements_w = placements.join(_weights, ["bottle_serial", "slot_idx"])
 
 # COMMAND ----------
 
-wide = cat.select("bottle_serial", "name", "distillery", "description", "rarity",
+wide = cat.select("bottle_serial", "sku", "name", "distillery", "description", "rarity",
                    F.col("retail_value").cast("double").alias("retail_value"), "image_url")
 
 for idx, label in enumerate(SLOT_NAMES):
@@ -279,7 +289,7 @@ if FILL_GAP_PLACEHOLDERS and placeholder_rows:
                  "tertiary_tier int, tertiary_band int, tertiary_weight int, "
                  "quaternary_tier int, quaternary_band int, quaternary_weight int, "
                  "quinary_tier int, quinary_band int, quinary_weight int")
-    ph = spark.createDataFrame(placeholder_rows, ph_schema)
+    ph = spark.createDataFrame(placeholder_rows, ph_schema).withColumn("sku", F.col("bottle_serial"))
     floor_pre = real_rows.unionByName(ph)
 else:
     floor_pre = real_rows
@@ -299,6 +309,7 @@ for label in SLOT_NAMES:
         F.col(f"{label}_band").alias("band_idx"),
         F.col(f"{label}_weight").alias("weight"),
         F.col("retail_value").cast("double").alias("retail_value"),
+        F.col("sku"),
     ).where(F.col("tier").isNotNull())
     slot_union = s if slot_union is None else slot_union.unionByName(s)
 
@@ -342,6 +353,20 @@ print("\nComposition and payout match targets." if ok_all else
 
 # COMMAND ----------
 
+# Spread: how many different bottles each tier draws from, the biggest single
+# bottle's share, and the chance 10 cracks show the same bottle twice before the
+# app's "not in your last 9 cracks" rule steps in. Thin tiers need more bottles.
+_sku_w = {}
+for r in slot_union.collect():
+    _sku_w.setdefault(int(r["tier"]), {}).setdefault(r["sku"], 0)
+    _sku_w[int(r["tier"])][r["sku"]] += int(r["weight"] or 0)
+print("\nSpread per tier:")
+for t in TIERS:
+    ws = list(_sku_w.get(t, {}).values())
+    tot = sum(ws) or 1
+    print(f"  Tier {t} (${TIER_PRICE[t]}): {len(ws):>4} bottles, biggest {max(ws, default=0) / tot * 100:4.1f}% "
+          f"of draws, repeat within 10 cracks {repeat_chance(ws) * 100:4.0f}% (before the no-repeat rule)")
+
 n_real = real_rows.count()
 n_placeholder = len(placeholder_rows)
 n_placements = sum(n for (_t, _b), (_w, n) in band_totals.items())
@@ -368,6 +393,7 @@ floor = floor_pre.select(
     # bottle_serial is already a uuid4 (see mock_data_generator), which satisfies the
     # `id uuid` column type on the Supabase side.
     F.col("bottle_serial").cast("string").alias("id"),
+    "sku",
     "name", "distillery", "description", "rarity",
     F.round("retail_value").cast("bigint").alias("retail_value"),
     "image_url",
@@ -395,7 +421,7 @@ if DRY_RUN:
           "Set DRY_RUN=False to write.")
     floor.orderBy(F.desc("primary_weight")).show(10, truncate=40)
 else:
-    (floor.write.mode(WRITE_MODE).saveAsTable(TARGET_TABLE))
+    (floor.write.mode(WRITE_MODE).option("overwriteSchema", "true").saveAsTable(TARGET_TABLE))  # adds sku
     print(f"Wrote {n} rows to {TARGET_TABLE} (mode={WRITE_MODE}).")
 
     # Spend the bottles in the ledger immediately. Waiting for

@@ -274,6 +274,74 @@ def floor_payout(placements):
     return sum(w * m for w, m in placements) / tot if tot else None
 
 
+# ---- Passion Spirits floor: many units of one bottle, spread across bottles ----
+# The floor is built from the Passion Spirits catalog (silver.bottles), where one
+# SKU is one bottle a player can win. A SKU can sit on the floor as several units
+# (rows), so a ship/store that retires one unit doesn't take the bottle away.
+UNITS_PER_SKU = 2
+
+# No single bottle gets more than this share of a tier's draws. Without it,
+# cell_weights() piles a win band's weight onto its one cheapest bottle and the
+# same bottle comes up again and again. Capping pushes that weight onto the
+# other bottles in the cell (the payout check after each build shows the cost).
+# A cell with too few bottles to stay under the cap splits evenly instead.
+MAX_SKU_SHARE = 0.03
+
+
+def sku_cell_weights(band_idx, items, prob=None):
+    """Integer weights for ONE (tier, band) cell whose rows are units of bottles.
+
+    `items` is a list of (key, sku, multiple) — one per row in the cell. Weight is
+    worked out per SKU (cell_weights() over one multiple per SKU, then capped at
+    MAX_SKU_SHARE of the tier), and each SKU's weight is split evenly across its
+    units. So a bottle stocked as 2 units is drawn exactly as often as one stocked
+    as 1: copies add depth, never odds. Returns {key: weight}."""
+    if not items:
+        return {}
+    by_sku = {}
+    for key, sku, m in items:
+        by_sku.setdefault(sku, {"keys": [], "m": m})["keys"].append(key)
+    skus = list(by_sku)
+    w = [float(x) for x in cell_weights(band_idx, [by_sku[k]["m"] for k in skus], prob)]
+
+    cap = MAX_SKU_SHARE * WEIGHT_SCALE
+    budget = sum(w)
+    if cap * len(skus) >= budget:         # the cap is reachable: water-fill under it
+        capped = set()
+        for _ in range(len(skus)):
+            over = [i for i, x in enumerate(w) if i not in capped and x > cap]
+            if not over:
+                break
+            capped.update(over)
+            spare = sum(w[i] - cap for i in over)
+            for i in over:
+                w[i] = cap
+            free = [i for i in range(len(w)) if i not in capped]
+            free_tot = sum(w[i] for i in free)
+            for i in free:
+                w[i] += spare * (w[i] / free_tot if free_tot else 1.0 / len(free))
+    else:                                 # too few bottles to stay under the cap
+        w = [budget / len(skus)] * len(skus)
+
+    out = {}
+    for sku, wt in zip(skus, w):
+        keys = by_sku[sku]["keys"]
+        for key in keys:
+            out[key] = max(1, int(round(wt / len(keys))))
+    return out
+
+
+def repeat_chance(probs, pulls=10):
+    """Chance that `pulls` draws from a tier include the same bottle twice, from
+    each bottle's (SKU's) share of the tier's draws. Birthday-problem estimate:
+    1 - exp(-C(pulls, 2) * sum(p^2)). The app also stops a player getting a bottle
+    they had in their last 9 cracks; this is the spread before that rule."""
+    import math
+    tot = sum(probs) or 1.0
+    s2 = sum((p / tot) ** 2 for p in probs)
+    return 1.0 - math.exp(-pulls * (pulls - 1) / 2 * s2)
+
+
 def weight_for_band(band_idx, n_bottles_in_band, tier=None, spirit=None):
     """Weight for ONE bottle so the band's total weight hits its target probability,
     split evenly across however many bottles currently sit in that band.
@@ -499,3 +567,11 @@ for _i, (_lo, _hi, _p) in enumerate(ODDS_CURVE):
 
 print("\nA $300 bottle is eligible for tiers:", eligible_tiers(300))
 print("Its primary (closest-to-par) tier:", primary_tier(300))
+
+# sku_cell_weights: copies never add odds, the cap holds, the budget is kept.
+_items = [("a1", "A", 1.01), ("a2", "A", 1.01)] + [(f"s{i}", f"S{i}", 1.05 + i * 0.01) for i in range(10)]
+_sw = sku_cell_weights(2, _items, prob=0.215)
+assert abs(sum(_sw.values()) - 0.215 * WEIGHT_SCALE) < 50, "sku_cell_weights must keep the band budget"
+assert _sw["a1"] + _sw["a2"] <= MAX_SKU_SHARE * WEIGHT_SCALE + 2, "one bottle above MAX_SKU_SHARE"
+assert _sw["a1"] == _sw["a2"], "units of one bottle share its weight evenly"
+

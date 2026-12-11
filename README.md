@@ -12,8 +12,8 @@ All Things Celr databricks.
 | `ingestion/load_passion_spirits_inventory.py` | Pulls the Passion Spirits Store Inventory API into `bronze.passion_spirits_{bourbon,agave,wine}` (every field + `raw_json`), copies all bottle images to the app's image bucket (defaults to **dev**: `dev_celr` + dev bucket) (`images/bottles/<spirit>/<sha256>`), detects transparent/white backgrounds, and sets each bottle's `primary_image_*`. API key in secret `passion-spirits/store-inventory-key`. |
 | `ingestion/build_passion_spirits_silver_gold.py` | Run right after the Passion Spirits loader. Builds `silver.bottles` (one conformed row per SKU) and `silver.bottle_price_history` (one row per price change, from the loader's append-only `bronze.passion_spirits_snapshots`), then `gold.bottle_details` / `gold.bottle_value_history`, exposed as `app.*` views for the app's `sync-bottle-history-from-databricks` hook. Value = midpoint of `price_min`/`price_max`. `bottle_id` = `uuid5("celr:passion-spirits:<sku>")`: at cutover, use it as `bottle_serial` in `01` so app ids match. |
 | `mock_data_generator/generate_*_bottles.py` | *(superseded by the Kindred loader)* Creates synthetic bottle inventory in bronze. |
-| `01_classify_and_enrich.py` | bronze → gold: assigns tiers/bands, LLM rarity + description. |
-| `02_build_bourbon_app_floor_weighted.py` / `03_..._agave_...` | gold → `app.*_weighted`: builds a floor from scratch. |
+| `01_classify_and_enrich.py` | `silver.bottles` (Passion Spirits, orderable only) → gold: lays each bottle out as up to `UNITS_PER_SKU` units, assigns tiers/bands, LLM rarity + description once per bottle. |
+| `02_build_bourbon_app_floor_weighted.py` / `03_..._agave_...` | gold → `app.*_weighted`: builds a floor from scratch, weighted per bottle, and prints each tier's spread. |
 | `04_sync_collection_from_unicorn.py` | Pulls the real collection; **Part 2 maintains the never-re-use ledger.** |
 | `05_replenish_floor.py` | Refills the floor after shipments and reweights it. **Schedule this.** |
 | `06_inventory_reorder_alert.py` | Emails what to buy and what to pay. **Schedule this.** |
@@ -21,6 +21,38 @@ All Things Celr databricks.
 | `07_margin_guard.py` | Hourly: house margin (expected from the floor, realized from `app.rips`); proposes odds fixes for approval on `/admin/odds`. **Schedule this.** |
 | `08_apply_odds_proposal.py` | Applies approved proposals: activates the curve, re-weights via `04`, syncs the app. **Schedule this** (every 15 min). |
 | `margin_guard_common.py` | Shared tables + floor-payout math for `07`/`08`. `%run` only. |
+
+## Passion Spirits is the only source
+
+The app floor is built only from the Passion Spirits catalog. Kindred, Unicorn and
+the mock generators no longer feed it. Run order:
+
+```
+ingestion/load_passion_spirits_inventory.py      (dry_run=false)
+ingestion/build_passion_spirits_silver_gold.py   -> silver.bottles (orderable only)
+01_classify_and_enrich.py                        -> gold.*_catalog (units)
+02 / 03 (dry_run=false)                          -> app.*_weighted
+app hook: sync-*-weighted-from-databricks (not the one-time replace: it drops image URLs)
+04_replenish_floor.py                            daily, after the inventory load
+```
+
+**Units.** A bottle (SKU) sits on the floor as up to `UNITS_PER_SKU` (2) rows, limited
+by its stock, so a ship/store that retires one row leaves the bottle drawable. Odds are
+set per bottle, not per row (`sku_cell_weights` in `00`): extra units never make a
+bottle more likely. Each unit has its own id, so the never-re-use ledger still works.
+
+**Spread.** No bottle gets more than `MAX_SKU_SHARE` (3%) of a tier's draws when the
+cell has enough bottles to allow it; `02`/`03` print, per tier, how many bottles it
+draws from and the chance 10 cracks repeat a bottle. Even 60 evenly spread bottles
+repeat within 10 cracks about half the time, so the app also has a rule:
+
+**No repeats in the app.** `draw_fresh_bottle()` (Supabase) skips any bottle from the
+player's last 9 cracks of that spirit. The skipped weight goes to the other bottles in
+the same band, so every band keeps its odds and the margin is unchanged.
+
+**Bottles that stop selling.** `04` pulls floor units whose bottle is no longer
+orderable and replaces them like a shipped bottle (logged as `stale:<id>`), and refreshes
+every unit's price, name and image from gold before re-weighting.
 
 ## The odds curve
 

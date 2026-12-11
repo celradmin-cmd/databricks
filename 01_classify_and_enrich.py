@@ -6,9 +6,10 @@
 # MAGIC %md
 # MAGIC # 01 · Classify + Enrich
 # MAGIC
-# MAGIC **Input:** the bronze inventory tables written by `mock_data_generator/` —
-# MAGIC `bronze.bourbon_inventory` and `bronze.agave_inventory` — each already shaped as
-# MAGIC `bottle_serial, name, category, description, rarity, retail_value, distillery`.
+# MAGIC **Input:** `silver.bottles`, the orderable Passion Spirits catalog built by
+# MAGIC `ingestion/build_passion_spirits_silver_gold.py`. Passion Spirits is the only
+# MAGIC source of app bottles: Kindred / mock inventory no longer feeds the floor.
+# MAGIC Each SKU becomes up to `UNITS_PER_SKU` **units** (rows) — see step 1.
 # MAGIC **Output:** curated `bourbon_catalog` / `agave_catalog` Gold tables where every
 # MAGIC bottle has (a) its eligible tier(s) and band, and
 # MAGIC (b) an LLM-generated **rarity** (`common` / `rare` / `legendary`) and **one-sentence
@@ -37,8 +38,7 @@ dbutils.widgets.dropdown("enrich", "true", ["true", "false"], "Run LLM enrichmen
 
 ENV         = dbutils.widgets.get("environment")
 CATALOG     = f"{ENV}_celr"                       # Unity Catalog: celr_prod / celr_dev
-BOURBON_SRC_TABLE = f"{CATALOG}.bronze.bourbon_inventory"
-AGAVE_SRC_TABLE   = f"{CATALOG}.bronze.agave_inventory"
+SILVER_BOTTLES    = f"{CATALOG}.silver.bottles"
 BOURBON_CATALOG_TBL = f"{CATALOG}.gold.bourbon_catalog"
 AGAVE_CATALOG_TBL = f"{CATALOG}.gold.agave_catalog"
 BOURBON_ODDS_VIEW   = f"{CATALOG}.gold.bourbon_tier_odds_breakdown"
@@ -51,38 +51,117 @@ DO_ENRICH    = dbutils.widgets.get("enrich") == "true"
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 1. Read source inventory
-# MAGIC Both bronze tables already carry `bottle_serial, name, category, description,
-# MAGIC rarity, retail_value, distillery` as-is (the mock generators populate rarity/
-# MAGIC description/distillery via LLM at generation time — no column renaming or price
-# MAGIC coalescing needed here, unlike the old single-table `bronze.inventory` source).
-# MAGIC Union both spirits so the classify + enrich steps below run once over both;
-# MAGIC the category-based split back into separate Gold tables happens in step 4.
+# MAGIC ## 1. Read the Passion Spirits catalog and lay out units
+# MAGIC One SKU is one bottle a player can win. On the floor it sits as up to
+# MAGIC `UNITS_PER_SKU` units (rows, each with its own `bottle_serial`), capped by the
+# MAGIC SKU's stock, so a ship/store that retires one unit leaves the bottle drawable.
+# MAGIC Odds are set per SKU, not per unit (`sku_cell_weights` in `00`), so extra units
+# MAGIC never make a bottle more likely.
+# MAGIC
+# MAGIC Units are carried from the previous gold catalog by `bottle_serial`, with their
+# MAGIC never-re-use flags (`ever_placed`, `app_status`, `first_placed_at`): a unit that
+# MAGIC has been on the app is never handed out again, and a new unit with the next
+# MAGIC `unit_no` takes its place. Units of a SKU that is no longer orderable are kept
+# MAGIC only if they were placed (for the ledger), flagged `is_orderable = false` so
+# MAGIC `04_replenish_floor.py` pulls them off the floor. Rarity and the one-line
+# MAGIC description are carried per SKU too, so the LLM runs once per new bottle.
 
 # COMMAND ----------
 
+import uuid
+import pandas as pd
 from pyspark.sql import functions as F
 
-# Re-use flags written back to bronze by `sync_collection_from_unicorn.py` Part 2.
-# This notebook rebuilds gold with `mode("overwrite")`, so anything not carried
-# through here is destroyed. `ever_placed` in particular is the ledger that stops a
-# bottle being shown on the app twice — dropping it would silently return every
-# spent bottle to the reserve pool. Defaulted for the first run, before `04` has
-# ever added the columns.
-FLAG_DEFAULTS = {
-    "app_status": F.lit("available").cast("string"),
-    "ever_placed": F.lit(False).cast("boolean"),
-    "first_placed_at": F.lit(None).cast("timestamp"),
-}
+SPIRIT_CATEGORY = {"bourbon": "WHISKEY", "agave": "AGAVE"}
 
-def with_flags(df):
-    for col, default in FLAG_DEFAULTS.items():
-        if col not in df.columns:
-            df = df.withColumn(col, default)
-    return df
+def unit_serial(sku, unit_no):
+    """Deterministic id for unit N of a SKU (uuid, as the app's id column needs)."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"celr:passion-spirits:{sku}:unit:{unit_no}"))
 
-src = (with_flags(spark.table(BOURBON_SRC_TABLE))
-       .unionByName(with_flags(spark.table(AGAVE_SRC_TABLE))))
+silver = (spark.table(SILVER_BOTTLES)
+    .where(F.col("spirit").isin(list(SPIRIT_CATEGORY)) & F.col("value").isNotNull())
+    .select("sku", "spirit", "name", "distillery", "description",
+            F.col("value").cast("double").alias("retail_value"), "image_url",
+            "inventory_quantity")
+    .toPandas())
+print(f"{len(silver)} orderable Passion Spirits bottles in {SILVER_BOTTLES}: "
+      + ", ".join(f"{k} {v}" for k, v in silver["spirit"].value_counts().items()))
+
+# Previous units, read before this notebook overwrites gold.
+prev_cols = ["bottle_serial", "sku", "unit_no", "name", "distillery", "description", "rarity",
+             "retail_value", "image_url", "category", "app_status", "ever_placed", "first_placed_at"]
+prev_parts = []
+for tbl in (BOURBON_CATALOG_TBL, AGAVE_CATALOG_TBL):
+    if spark.catalog.tableExists(tbl) and {"sku", "unit_no"} <= set(spark.table(tbl).columns):
+        prev_parts.append(spark.table(tbl).where(F.col("sku").isNotNull()).select(*prev_cols).toPandas())
+prev = pd.concat(prev_parts) if prev_parts else pd.DataFrame(columns=prev_cols)
+# pandas turns SQL NULL into NaN / NaT; bool(NaN) is True, so normalise to None first.
+prev = prev.astype(object).where(pd.notna(prev), None)
+print(f"{len(prev)} units carried from the previous gold catalog.")
+
+# Which units are live on a floor right now, read from the floor itself rather than
+# trusting a stored app_status that another job may not have refreshed.
+on_floor = set()
+for tbl in (f"{CATALOG}.app.bourbons_weighted", f"{CATALOG}.app.agave_weighted"):
+    if spark.catalog.tableExists(tbl):
+        on_floor |= {r["id"] for r in spark.table(tbl).select("id").collect()}
+
+def _used(u):
+    return bool(u["ever_placed"]) or u["bottle_serial"] in on_floor
+
+def _status(u):
+    if u["bottle_serial"] in on_floor:
+        return "in_app"
+    return "retired" if u["ever_placed"] else "available"
+
+units = []
+prev_by_sku = {sku: g.to_dict("records") for sku, g in prev.groupby("sku")} if len(prev) else {}
+for b in silver.to_dict("records"):
+    old = sorted(prev_by_sku.pop(b["sku"], []), key=lambda u: u["unit_no"])
+    known = next((u for u in old if u.get("rarity")), {})
+    base = {
+        "sku": b["sku"], "name": b["name"], "category": SPIRIT_CATEGORY[b["spirit"]],
+        "retail_value": float(b["retail_value"]), "image_url": b["image_url"],
+        "distillery": b["distillery"] or known.get("distillery"),
+        # the short LLM sentence from an earlier run beats the store's long copy
+        "description": known.get("description") or b["description"],
+        "rarity": known.get("rarity"), "is_orderable": True,
+    }
+    qty = b["inventory_quantity"]
+    want_fresh = min(UNITS_PER_SKU, max(int(qty) if pd.notna(qty) else 1, 1))
+    kept = [u for u in old if _used(u)]
+    live = sum(u["bottle_serial"] in on_floor for u in old)
+    want_fresh = max(0, want_fresh - live)          # top up to UNITS_PER_SKU live units
+    fresh = [u for u in old if not _used(u)][:want_fresh]
+    next_no = max([int(u["unit_no"]) for u in old], default=0) + 1
+    while len(fresh) < want_fresh:
+        fresh.append({"bottle_serial": unit_serial(b["sku"], next_no), "unit_no": next_no,
+                      "app_status": "available", "ever_placed": False, "first_placed_at": None})
+        next_no += 1
+    for u in kept + fresh:
+        units.append({**base, "bottle_serial": u["bottle_serial"], "unit_no": int(u["unit_no"]),
+                      "app_status": _status(u),
+                      "ever_placed": bool(u["ever_placed"]), "first_placed_at": u["first_placed_at"]})
+
+# SKUs that dropped out of the orderable catalog: keep only units that were placed.
+dropped = 0
+for sku, old in prev_by_sku.items():
+    for u in old:
+        if _used(u):
+            units.append({**{k: u[k] for k in prev_cols}, "unit_no": int(u["unit_no"]),
+                          "app_status": _status(u),
+                          "ever_placed": bool(u["ever_placed"]), "is_orderable": False})
+        else:
+            dropped += 1
+print(f"{len(units)} units ({sum(u['is_orderable'] for u in units)} orderable); "
+      f"{dropped} unused units of no-longer-orderable bottles dropped.")
+
+UNIT_SCHEMA = ("bottle_serial string, sku string, unit_no int, name string, category string, "
+               "distillery string, description string, rarity string, retail_value double, "
+               "image_url string, is_orderable boolean, app_status string, ever_placed boolean, "
+               "first_placed_at timestamp")
+_order = [c.split()[0] for c in UNIT_SCHEMA.split(", ")]
+src = spark.createDataFrame([tuple(u.get(c) for c in _order) for u in units], UNIT_SCHEMA)
 
 # COMMAND ----------
 
@@ -124,7 +203,10 @@ if unplaceable.count() > 0:
     print("Bottles that fit no tier curve (review these):")
     unplaceable.select("name", "retail_value").show(truncate=False)
 
-catalog = catalog.where(F.col("placeable"))
+# Placed units stay even if they no longer fit a tier: they are the never-re-use
+# ledger, and dropping one would let a later run mint its unit_no again.
+catalog = catalog.where(F.col("placeable") | F.col("ever_placed")
+                        | F.col("app_status").isin("in_app", "retired"))
 
 # COMMAND ----------
 
@@ -136,9 +218,8 @@ catalog = catalog.where(F.col("placeable"))
 # MAGIC guesswork. This rarity is the LLM's judgment of real-world scarcity; it is independent of
 # MAGIC the tier/band math (which stays purely retail-value driven).
 # MAGIC
-# MAGIC Bottles already fully populated by `mock_data_generator/` (rarity + description +
-# MAGIC distillery all set) are skipped entirely — no LLM call, no overwrite. This step
-# MAGIC exists for inventory that arrives without that generator-side enrichment.
+# MAGIC Runs once per SKU, not per unit. SKUs enriched on an earlier run carry their rarity
+# MAGIC and description forward (step 1) and are skipped — no LLM call, no overwrite.
 # MAGIC
 # MAGIC Auth is automatic inside Databricks via the MLflow deployments client — no token to manage.
 
@@ -210,8 +291,8 @@ def enrich(name, distillery, retail_value):
 
 import pandas as pd
 
-rows = (catalog.select("bottle_serial", "name", "distillery", "retail_value", "rarity", "description")
-        .distinct().toPandas().to_dict("records"))
+rows = (catalog.select("sku", "name", "distillery", "retail_value", "rarity", "description")
+        .dropDuplicates(["sku"]).toPandas().to_dict("records"))
 
 def _populated(r):
     return bool(r.get("rarity")) and bool(r.get("description")) and bool(r.get("distillery"))
@@ -221,30 +302,28 @@ skipped = 0
 for r in rows:
     if _populated(r):
         skipped += 1
-        continue  # already has rarity/description/distillery from bronze — no LLM call, no overwrite
+        continue  # rarity/description/distillery carried from the last run — no LLM call
     if DO_ENRICH:
         rarity, desc, distillery = enrich(r["name"], r.get("distillery"), r["retail_value"])
     else:
         rarity, desc, distillery = r.get("rarity") or _price_rarity(r["retail_value"]), r.get("description"), r.get("distillery")
-    results.append({"bottle_serial": r["bottle_serial"], "llm_rarity": rarity,
+    results.append({"sku": r["sku"], "llm_rarity": rarity,
                      "llm_description": desc, "llm_distillery": distillery})
     print(f"[{rarity:9}] {r['name']}: {desc}")
 
-print(f"enriched {len(results)} of {len(rows)} distinct bottles ({skipped} already complete, skipped)")
+print(f"enriched {len(results)} of {len(rows)} distinct SKUs ({skipped} already complete, skipped)")
 
 enrich_df = spark.createDataFrame(pd.DataFrame(results)) if results else None
 
-# Overlay LLM values only where they exist; coalesce keeps the original bronze value for
+# Overlay LLM values only where they exist; coalesce keeps the carried value for
 # every row that was skipped above (enrich_df has no match for it, so llm_* is null).
-# Joined on bottle_serial (unique per physical bottle) — NOT name, since the generator
-# allows repeated names across different price points ("real_commodity" mode), and a
-# name-keyed join fans a bottle out against every other bottle sharing its name,
-# bleeding one bottle's description/rarity into an unrelated one.
+# Joined on sku (one bottle, every unit of it) — NOT name, which two different SKUs
+# (e.g. 750ml and 1.75L) can share. The store's distillery wins over the LLM's guess.
 if enrich_df is not None:
-    catalog = catalog.join(enrich_df, on="bottle_serial", how="left")\
+    catalog = catalog.join(enrich_df, on="sku", how="left")\
         .withColumn("rarity", F.coalesce(F.col("llm_rarity"), F.col("rarity")))\
         .withColumn("description", F.coalesce(F.col("llm_description"), F.col("description")))\
-        .withColumn("distillery", F.coalesce(F.col("llm_distillery"), F.col("distillery")))\
+        .withColumn("distillery", F.coalesce(F.col("distillery"), F.col("llm_distillery")))\
         .drop("llm_rarity", "llm_description", "llm_distillery")
 
 # COMMAND ----------
@@ -292,9 +371,9 @@ whiskeyCatalog.display()
     F.col("retail_value").cast("double").alias("retail_value"),
     F.col("distillery"),
     "primary_tier", "primary_band", "eligible_tiers",
-    F.lit(None).cast("string").alias("image_url"),   # populate from retailer photos later
+    "image_url", "sku", "unit_no", "is_orderable",
     F.current_timestamp().alias("cataloged_at"),
-    # Carried through from bronze — see `with_flags` above. Without these the
+    # Carried from the previous gold catalog — see step 1. Without these the
     # overwrite below would wipe the never-re-use ledger.
     "app_status", "ever_placed", "first_placed_at",
  )
@@ -311,9 +390,9 @@ display(spark.table(AGAVE_CATALOG_TBL).select("name", "retail_value", "primary_t
     F.col("retail_value").cast("double").alias("retail_value"),
     F.col("distillery"),
     "primary_tier", "primary_band", "eligible_tiers",
-    F.lit(None).cast("string").alias("image_url"),   # populate from retailer photos later
+    "image_url", "sku", "unit_no", "is_orderable",
     F.current_timestamp().alias("cataloged_at"),
-    # Carried through from bronze — see `with_flags` above. Without these the
+    # Carried from the previous gold catalog — see step 1. Without these the
     # overwrite below would wipe the never-re-use ledger.
     "app_status", "ever_placed", "first_placed_at",
  )
