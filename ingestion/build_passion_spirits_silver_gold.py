@@ -17,6 +17,8 @@
 # MAGIC ## Value
 # MAGIC `value = round((price_min + price_max) / 2, 2)`, the midpoint of the feed's price range
 # MAGIC (falls back to whichever side exists). Products with no price are left out of history.
+# MAGIC Only orderable bottles (`is_orderable`) reach silver.bottles and gold; the feed has no
+# MAGIC price for the rest.
 # MAGIC
 # MAGIC ## bottle_id
 # MAGIC `uuid5(NAMESPACE_URL, "celr:passion-spirits:<sku>")`. Deterministic, so it never changes
@@ -73,8 +75,10 @@ if not bronze_union:
 
 spark.sql(f"""
 CREATE OR REPLACE TABLE {SILVER}.bottles
-COMMENT 'Passion Spirits bottles, one conformed row per SKU (build_passion_spirits_silver_gold.py)'
+COMMENT 'Orderable Passion Spirits bottles, one conformed row per SKU (build_passion_spirits_silver_gold.py)'
 AS
+-- only bottles that can be ordered now: the feed nulls the price of the rest
+SELECT * FROM (
 SELECT
   ps_bottle_id(sku)                                        AS bottle_id,
   sku, upc, spirit, name, slug,
@@ -108,6 +112,8 @@ FROM ({bronze_union})
 WHERE sku IS NOT NULL
 -- a SKU re-classified between runs sits in two bronze tables; keep the live, newest one
 QUALIFY row_number() OVER (PARTITION BY sku ORDER BY coalesce(is_active, true) DESC, pulled_at DESC) = 1
+)
+WHERE is_orderable
 """)
 print(f"silver.bottles: {spark.table(f'{SILVER}.bottles').count()} rows")
 
@@ -182,6 +188,7 @@ AS
 SELECT bottle_id, sku, spirit, date_trunc('SECOND', valid_from) AS recorded_at, value, price_min, price_max,
        'passion_spirits' AS source
 FROM {SILVER}.bottle_price_history
+WHERE sku IN (SELECT sku FROM {SILVER}.bottles)
 """)
 
 # The app reads only {catalog}.app.*; views keep gold the single source of truth.
