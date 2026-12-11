@@ -106,6 +106,18 @@ prev = pd.concat(prev_parts) if prev_parts else pd.DataFrame(columns=prev_cols)
 prev = prev.astype(object).where(pd.notna(prev), None)
 print(f"{len(prev)} units carried from the previous gold catalog.")
 
+_SESSION_TZ = spark.conf.get("spark.sql.session.timeZone")
+
+def _ts(v):
+    """toPandas() returns timestamps as tz-naive pandas Timestamps in the session time
+    zone, and Spark Connect refuses to convert a tz-naive Timestamp back. Localise it."""
+    if v is None:
+        return None
+    t = pd.Timestamp(v)
+    if t.tzinfo is None:
+        t = t.tz_localize(_SESSION_TZ)
+    return t.to_pydatetime()
+
 # Which units are live on a floor right now, read from the floor itself rather than
 # trusting a stored app_status that another job may not have refreshed.
 on_floor = set()
@@ -148,7 +160,7 @@ for b in silver.to_dict("records"):
     for u in kept + fresh:
         units.append({**base, "bottle_serial": u["bottle_serial"], "unit_no": int(u["unit_no"]),
                       "app_status": _status(u),
-                      "ever_placed": bool(u["ever_placed"]), "first_placed_at": u["first_placed_at"]})
+                      "ever_placed": bool(u["ever_placed"]), "first_placed_at": _ts(u["first_placed_at"])})
 
 # SKUs that dropped out of the orderable catalog: keep only units that were placed.
 dropped = 0
@@ -157,7 +169,8 @@ for sku, old in prev_by_sku.items():
         if _used(u):
             units.append({**{k: u[k] for k in prev_cols}, "unit_no": int(u["unit_no"]),
                           "app_status": _status(u),
-                          "ever_placed": bool(u["ever_placed"]), "is_orderable": False})
+                          "ever_placed": bool(u["ever_placed"]), "is_orderable": False,
+                          "first_placed_at": _ts(u["first_placed_at"])})
         else:
             dropped += 1
 print(f"{len(units)} units ({sum(u['is_orderable'] for u in units)} orderable); "
