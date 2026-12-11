@@ -37,9 +37,9 @@
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "prod_celr", "Unity Catalog")
+dbutils.widgets.text("catalog", "dev_celr", "Unity Catalog (dev_celr / prod_celr)")
 dbutils.widgets.text("app_schema", "app", "App schema")
-dbutils.widgets.text("app_base_url", "https://thecelr.com", "App URL (for the sync hooks)")
+dbutils.widgets.text("app_base_url", "https://dev.thecelr.com", "App URL (for the sync hooks; prod: https://thecelr.com)")
 dbutils.widgets.text("approval_max_age_hours", "24", "Ignore approvals older than this")
 dbutils.widgets.dropdown("dry_run", "true", ["true", "false"], "Dry run (show what would apply)")
 
@@ -55,8 +55,11 @@ DRY_RUN   = dbutils.widgets.get("dry_run") == "true"
 
 # COMMAND ----------
 
+# MAGIC %run ./app_hooks
+
+# COMMAND ----------
+
 import datetime as dt, json
-import requests
 
 def pct(x):
     return "n/a" if x is None else f"{x * 100:.1f}%"
@@ -77,13 +80,7 @@ def reweight_and_sync(spirit):
     and POST the app's sync hook. Raises if 04 fails; returns the sync result."""
     dbutils.notebook.run("./04_replenish_floor", 3600,
                          {"catalog": CATALOG, "app_schema": APP, "spirit": spirit, "dry_run": "false"})
-    try:
-        r = requests.post(f"{APP_URL}/api/public/hooks/{SYNC_HOOKS[spirit]}", timeout=300)
-        sync = r.json() if r.headers.get("Content-Type", "").startswith("application/json") else {"ok": r.ok}
-        sync["http_status"] = r.status_code
-    except Exception as e:
-        sync = {"ok": False, "error": str(e)}
-    return sync
+    return post_app_hook(APP_URL, SYNC_HOOKS[spirit])
 
 def sync_problem(spirit, what, sync):
     return (f"[{spirit}] {what} applied in Databricks, but the app sync failed: "

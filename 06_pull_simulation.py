@@ -51,7 +51,7 @@
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "prod_celr", "Unity Catalog")
+dbutils.widgets.text("catalog", "dev_celr", "Unity Catalog (dev_celr / prod_celr)")
 dbutils.widgets.text("gold_schema", "gold", "Gold schema (where simulation tables are written)")
 dbutils.widgets.text("app_schema", "app", "App schema (where the live floor is read from)")
 dbutils.widgets.dropdown("spirit", "both", ["both", "bourbon", "agave"], "Spirit to simulate")

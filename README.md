@@ -18,8 +18,8 @@ All Things Celr databricks.
 | `05_replenish_floor.py` | Refills the floor after shipments and reweights it. **Schedule this.** |
 | `06_inventory_reorder_alert.py` | Emails what to buy and what to pay. **Schedule this.** |
 | `07_pull_simulation.py` | Simulates pulls tier by tier; feeds the dashboard below. Run ad hoc. |
-| `07_margin_guard.py` | Hourly: house margin (expected from the floor, realized from `app.rips`); proposes odds fixes for approval on `/admin/odds`. **Schedule this.** |
-| `08_apply_odds_proposal.py` | Applies approved proposals: activates the curve, re-weights via `04`, syncs the app. **Schedule this** (every 15 min). |
+| `07_margin_guard.py` | Hourly: house margin (expected from the floor, realized from `app.rips`); proposes re-weights for approval on `/admin/odds`. Never changes odds. |
+| `08_apply_odds_proposal.py` | Applies house margin changes and approved re-weights: re-weights via `04`, syncs the app. Every 15 min. |
 | `margin_guard_common.py` | Shared tables + floor-payout math for `07`/`08`. `%run` only. |
 
 ## Passion Spirits is the only source
@@ -131,16 +131,43 @@ the odds.**
   a row to `app.house_margin_targets` and starts `08`, which re-weights both
   spirits for the new target. `07` holds off proposing while that is pending.
 
-### Jobs to create
-| Job | Notebook | Schedule | Parameters |
-|---|---|---|---|
-| `celr-margin-guard` | `07_margin_guard.py` | hourly | `dry_run=false`, `app_base_url` |
-| `celr-apply-odds` | `08_apply_odds_proposal.py` | every 15 min, max 1 concurrent run | `dry_run=false`, `app_base_url` |
+### Jobs
+Defined in `resources/jobs.yml` and deployed as a bundle — see "Deploying" below.
 
-Put the recipients on each job's **on failure** notification. Both jobs fail on
-purpose when there's something to tell you, like `05_inventory_reorder_alert.py`. Set the apply job's id as
-`DATABRICKS_ODDS_APPLY_JOB_ID` in the app's environment, so Approve and a margin
-change start it immediately instead of waiting for the next 15-minute run.
+| Job | Notebook | Schedule |
+|---|---|---|
+| `celr-margin-guard` | `07_margin_guard.py` | hourly |
+| `celr-apply-margin` | `08_apply_odds_proposal.py` | every 15 min, max 1 concurrent run, queued |
+| `celr-inventory-daily` | load → silver/gold → `01` → `04` → sync hooks, `05` | daily 05:00 Chicago |
+
+Several jobs fail on purpose when there's something to tell you, so failure emails
+are the alerts (`failure_emails` in the bundle). Set the apply job's id as
+`DATABRICKS_ODDS_APPLY_JOB_ID` in each app environment (dev and prod jobs have
+different ids), so Approve and a margin change start it immediately.
+
+## Deploying
+
+`databricks.yml` is a Databricks Asset Bundle with two targets:
+
+| | `dev` | `prod` |
+|---|---|---|
+| Branch | `dev` | `main` (deploy refuses any other) |
+| Catalog / app | `dev_celr` / dev.thecelr.com | `prod_celr` / thecelr.com |
+| Schedules | paused (development mode); job names prefixed `[dev …]` | live |
+| Runs as | the deployer | `prod_service_principal` |
+
+`.github/workflows/deploy-bundle.yml` deploys on every push to `dev` or `main` (setup
+in its header). By hand:
+
+```
+databricks bundle validate -t dev -p celr
+databricks bundle deploy   -t dev -p celr
+databricks bundle run celr_apply_margin -t dev -p celr
+```
+
+Every notebook defaults to `dev_celr` and dev.thecelr.com, so running one by hand
+can't touch prod; jobs pass the target's values as parameters. Hooks to the app send
+`x-hook-secret` from the Databricks secret `celr-app/hooks-secret-<env>` (`app_hooks.py`).
 
 ## Scheduling
 

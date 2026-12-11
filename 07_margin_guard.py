@@ -48,7 +48,7 @@
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "prod_celr", "Unity Catalog")
+dbutils.widgets.text("catalog", "dev_celr", "Unity Catalog (dev_celr / prod_celr)")
 dbutils.widgets.text("app_schema", "app", "App schema")
 dbutils.widgets.text("windows_hours", "24,168,720", "Realized-margin windows, hours")
 dbutils.widgets.text("min_pulls", "30", "Pulls needed before a window's realized margin can alert")
@@ -57,7 +57,7 @@ dbutils.widgets.text("proposal_ttl_hours", "24", "Hours before an undecided prop
 dbutils.widgets.text("renotify_hours", "24", "Re-send an unresolved alert after this many hours")
 dbutils.widgets.text("reject_cooldown_hours", "24", "Hours after a rejection before proposing again")
 dbutils.widgets.text("llm_endpoint", "databricks-llama-4-maverick", "Model serving endpoint for the summary")
-dbutils.widgets.text("app_base_url", "https://thecelr.com", "App URL (for the approval link)")
+dbutils.widgets.text("app_base_url", "https://dev.thecelr.com", "App URL (for the approval link; prod: https://thecelr.com)")
 dbutils.widgets.dropdown("fail_on_alert", "true", ["true", "false"], "Fail the run to send the alert email")
 dbutils.widgets.dropdown("dry_run", "true", ["true", "false"], "Dry run (read + decide, no writes, no alert)")
 

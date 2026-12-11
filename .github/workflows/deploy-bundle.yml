@@ -1,0 +1,41 @@
+# Deploys the Databricks bundle (databricks.yml):
+#   push to dev  -> bundle deploy -t dev   (dev_celr, schedules paused)
+#   push to main -> bundle deploy -t prod  (prod_celr, schedules live)
+#
+# Setup, once, in GitHub → Settings → Environments:
+#   environment "dev" and "prod", each with
+#     secrets   DATABRICKS_CLIENT_ID / DATABRICKS_CLIENT_SECRET  (a service principal's OAuth secret)
+#   "prod" also
+#     variable  BUNDLE_VAR_prod_service_principal  (application id prod jobs run as)
+#     variable  BUNDLE_VAR_failure_emails          (JSON list, e.g. ["ops@example.com"])
+#   Add required reviewers to "prod" if a human should approve each prod deploy.
+
+name: Deploy Databricks bundle
+
+on:
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+concurrency:
+  group: databricks-deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'main' && 'prod' || 'dev' }}
+    env:
+      TARGET: ${{ github.ref_name == 'main' && 'prod' || 'dev' }}
+      DATABRICKS_HOST: https://dbc-14495dd4-944f.cloud.databricks.com
+      DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+      DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+      BUNDLE_VAR_prod_service_principal: ${{ vars.BUNDLE_VAR_prod_service_principal }}
+      BUNDLE_VAR_failure_emails: ${{ vars.BUNDLE_VAR_failure_emails || '[]' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: databricks/setup-cli@main
+      - name: Validate
+        run: databricks bundle validate -t "$TARGET"
+      - name: Deploy
+        run: databricks bundle deploy -t "$TARGET"

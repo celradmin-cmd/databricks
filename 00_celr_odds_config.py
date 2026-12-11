@@ -153,7 +153,14 @@ assert set(SELLABLE_TIERS) <= set(TIER_PRICE), "SELLABLE_TIERS references a tier
 HOUSE_MARGIN_DEFAULT = 0.07        # launch target (Dec 2026)
 HOUSE_MARGIN_RANGE = (0.03, 0.20)  # what /admin/odds and the table may set; outside it is refused
 HOUSE_MARGIN_TOLERANCE = 0.015     # the guard acts when a floor's expected margin is off target by more
-HOUSE_MARGIN_TABLE = "prod_celr.app.house_margin_targets"
+# The catalog this run reads and writes (job parameter `catalog`; dev_celr by default,
+# so a notebook run by hand never touches prod). Callers define the same widget.
+try:
+    _CONFIG_CATALOG = dbutils.widgets.get("catalog")
+except Exception:
+    dbutils.widgets.text("catalog", "dev_celr", "Unity Catalog (dev_celr / prod_celr)")
+    _CONFIG_CATALOG = dbutils.widgets.get("catalog")
+HOUSE_MARGIN_TABLE = f"{_CONFIG_CATALOG}.app.house_margin_targets"
 
 
 def band_target_position(margin=None):

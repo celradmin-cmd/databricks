@@ -1,0 +1,132 @@
+# CËLR jobs. Written once; databricks.yml's targets fill in catalog, app URL,
+# buckets and secrets. All tasks run on serverless (no cluster spec), on the
+# notebook environment each notebook declares in its header.
+#
+# Several jobs FAIL ON PURPOSE when there is something to tell you (stock to buy,
+# a margin problem, a failed sync): the failure email is the alert.
+
+resources:
+  jobs:
+
+    celr_inventory_daily:
+      name: celr-inventory-daily
+      description: >
+        Daily: catch up rips, load the Passion Spirits inventory, rebuild silver/gold,
+        classify (incremental), replenish and re-weight both floors, sync the app,
+        then email what to buy.
+      schedule:
+        quartz_cron_expression: "0 0 5 * * ?"     # 05:00 Chicago
+        timezone_id: America/Chicago
+      max_concurrent_runs: 1
+      email_notifications:
+        on_failure: ${var.failure_emails}
+      permissions:
+        - level: CAN_MANAGE_RUN
+          service_principal_name: ${var.app_service_principal}
+      tasks:
+        - task_key: sync_rips
+          notebook_task:
+            notebook_path: ../jobs/post_app_hooks.py
+            base_parameters:
+              app_base_url: ${var.app_base_url}
+              hooks: sync-rips-to-databricks
+              hooks_secret_key: ${var.hooks_secret_key}
+
+        - task_key: load_inventory
+          notebook_task:
+            notebook_path: ../ingestion/load_passion_spirits_inventory.py
+            base_parameters:
+              catalog: ${var.catalog}
+              bucket: ${var.image_bucket}
+              cdn_base: ${var.app_base_url}
+              aws_service_credential: ${var.image_service_credential}
+              dry_run: "false"
+
+        - task_key: build_silver_gold
+          depends_on: [{ task_key: load_inventory }]
+          notebook_task:
+            notebook_path: ../ingestion/build_passion_spirits_silver_gold.py
+            base_parameters:
+              catalog: ${var.catalog}
+
+        - task_key: classify_enrich
+          depends_on: [{ task_key: build_silver_gold }]
+          notebook_task:
+            notebook_path: ../01_classify_and_enrich.py
+            base_parameters:
+              environment: ${var.environment}
+              catalog: ${var.catalog}
+
+        - task_key: replenish_floor
+          depends_on: [{ task_key: classify_enrich }, { task_key: sync_rips }]
+          notebook_task:
+            notebook_path: ../04_replenish_floor.py
+            base_parameters:
+              catalog: ${var.catalog}
+              spirit: both
+              dry_run: "false"
+
+        - task_key: sync_floor_to_app
+          depends_on: [{ task_key: replenish_floor }]
+          notebook_task:
+            notebook_path: ../jobs/post_app_hooks.py
+            base_parameters:
+              app_base_url: ${var.app_base_url}
+              hooks: sync-bourbons-weighted-from-databricks,sync-agave-weighted-from-databricks
+              hooks_secret_key: ${var.hooks_secret_key}
+
+        - task_key: reorder_alert
+          depends_on: [{ task_key: replenish_floor }]
+          notebook_task:
+            notebook_path: ../05_inventory_reorder_alert.py
+            base_parameters:
+              catalog: ${var.catalog}
+              fail_on_alert: "true"
+
+    celr_margin_guard:
+      name: celr-margin-guard
+      description: >
+        Hourly: expected and realized house margin vs HOUSE_MARGIN_TARGET; proposes
+        re-weights for approval on /admin/odds. Never changes odds.
+      schedule:
+        quartz_cron_expression: "0 5 * * * ?"     # :05 past every hour
+        timezone_id: America/Chicago
+      max_concurrent_runs: 1
+      email_notifications:
+        on_failure: ${var.failure_emails}
+      tasks:
+        - task_key: margin_guard
+          notebook_task:
+            notebook_path: ../07_margin_guard.py
+            base_parameters:
+              catalog: ${var.catalog}
+              app_base_url: ${var.app_base_url}
+              dry_run: "false"
+              fail_on_alert: "true"
+
+    celr_apply_margin:
+      name: celr-apply-margin
+      description: >
+        Applies house margin changes and approved re-weights from /admin/odds:
+        re-weights via 04 and syncs the app. The app starts it on demand
+        (DATABRICKS_ODDS_APPLY_JOB_ID = this job's id); the schedule is the fallback.
+      schedule:
+        quartz_cron_expression: "0 0/15 * * * ?"  # every 15 minutes
+        timezone_id: America/Chicago
+      max_concurrent_runs: 1
+      queue:
+        enabled: true                              # an app trigger during a run waits, not fails
+      email_notifications:
+        on_failure: ${var.failure_emails}
+      permissions:
+        - level: CAN_MANAGE_RUN
+          service_principal_name: ${var.app_service_principal}
+      tasks:
+        - task_key: apply_margin
+          notebook_task:
+            notebook_path: ../08_apply_odds_proposal.py
+            base_parameters:
+              catalog: ${var.catalog}
+              app_base_url: ${var.app_base_url}
+              dry_run: "false"
+              hooks_secret_key: ${var.hooks_secret_key}

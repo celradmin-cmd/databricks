@@ -1,0 +1,77 @@
+# Databricks Asset Bundle for CËLR's notebooks and jobs.
+#
+#   dev  branch -> target dev   (dev_celr,  https://dev.thecelr.com, schedules paused)
+#   main branch -> target prod  (prod_celr, https://thecelr.com,     schedules live)
+#
+# .github/workflows/deploy-bundle.yml deploys on every push to either branch.
+# By hand:  databricks bundle validate -t dev -p celr
+#           databricks bundle deploy   -t dev -p celr
+#           databricks bundle run celr_margin_guard -t dev -p celr
+# The jobs themselves are in resources/jobs.yml; this file only says where each
+# target deploys and what it passes them.
+
+bundle:
+  name: celr
+
+include:
+  - resources/*.yml
+
+sync:
+  exclude:
+    - archive/**
+    - .github/**
+
+variables:
+  catalog:
+    description: Unity Catalog every job reads and writes
+    default: dev_celr
+  environment:
+    description: 01_classify_and_enrich's environment widget (dev / prod -> <env>_celr)
+    default: dev
+  app_base_url:
+    description: The app these jobs sync to and link to
+    default: https://dev.thecelr.com
+  image_bucket:
+    default: celr-dev-web-bottle-images-652816804147
+  image_service_credential:
+    default: celr-dev-images
+  hooks_secret_key:
+    description: Key in the celr-app secret scope holding this environment's HOOKS_SECRET
+    default: hooks-secret-dev
+  app_service_principal:
+    description: Application id of the app's service principal (loveable-celr-sp); gets CAN_MANAGE_RUN so the app can start the apply job
+    default: 801da19e-8d7a-4ef3-8c93-915034a638ed
+  prod_service_principal:
+    description: Application id of the service principal prod jobs run as (prod only)
+    default: ""
+  failure_emails:
+    description: Who gets each job's failure email (several jobs fail on purpose to alert)
+    type: complex
+    default: []
+
+targets:
+  dev:
+    mode: development          # job names prefixed [dev <user>], schedules paused
+    default: true
+    workspace:
+      host: https://dbc-14495dd4-944f.cloud.databricks.com
+
+  prod:
+    mode: production
+    git:
+      branch: main             # refuses to deploy prod from any other branch
+    workspace:
+      host: https://dbc-14495dd4-944f.cloud.databricks.com
+      # The deployer's own folder (the CI service principal's), not /Shared: only it can change prod code.
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+    run_as:
+      # A dedicated deploy/run service principal (application id). Set it in the
+      # GitHub "prod" environment as BUNDLE_VAR_prod_service_principal.
+      service_principal_name: ${var.prod_service_principal}
+    variables:
+      catalog: prod_celr
+      environment: prod
+      app_base_url: https://thecelr.com
+      image_bucket: celr-prod-web-bottle-images-652816804147
+      image_service_credential: celr-prod-images
+      hooks_secret_key: hooks-secret-prod
