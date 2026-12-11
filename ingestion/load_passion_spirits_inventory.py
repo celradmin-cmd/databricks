@@ -9,7 +9,7 @@
 # MAGIC
 # MAGIC | Table | What |
 # MAGIC |---|---|
-# MAGIC | `bronze.passion_spirits_bourbon` | one row per SKU in any whiskey category (bourbon, scotch, single malt, rye, …); set `whiskey_scope = bourbon` for bourbon only |
+# MAGIC | `bronze.passion_spirits_bourbon` | one row per SKU in a bourbon category |
 # MAGIC | `bronze.passion_spirits_agave` | one row per SKU in a tequila / mezcal / agave category |
 # MAGIC | `bronze.passion_spirits_wine` | one row per SKU in a wine category |
 # MAGIC | `bronze.passion_spirits_categories` | every category seen, with product counts and which table it feeds |
@@ -70,8 +70,8 @@ dbutils.widgets.text("api_base_url", "https://api.passionspirits.com", "API base
 dbutils.widgets.text("secret_scope", "passion-spirits", "Secret scope holding the API key")
 dbutils.widgets.text("secret_key", "store-inventory-key", "Secret key name of the API key")
 dbutils.widgets.text("max_pages", "0", "Stop after N pages (0 = all; for testing)")
-dbutils.widgets.dropdown("whiskey_scope", "all_whiskey", ["all_whiskey", "bourbon"],
-                         "Bourbon table: every whiskey (scotch, single malt, rye...) or bourbon categories only")
+dbutils.widgets.dropdown("whiskey_scope", "bourbon", ["bourbon", "all_whiskey"],
+                         "Bourbon table: bourbon categories only, or every whiskey")
 dbutils.widgets.text("bucket", "celr-dev-web-bottle-images-652816804147", "Image S3 bucket (prod: celr-prod-web-bottle-images-652816804147)")
 dbutils.widgets.text("cdn_base", "https://dev.thecelr.com", "Public base URL that serves /images/* (prod: https://thecelr.com)")
 dbutils.widgets.text("aws_region", "us-east-1", "AWS region of the bucket")
@@ -122,7 +122,6 @@ import hashlib, html, json, re
 AGAVE_WORDS = {"tequila", "mezcal", "agave", "sotol", "raicilla", "bacanora"}
 WINE_ROOTS  = {"wine", "wines"}
 SPIRIT_PRIORITY = ("agave", "bourbon", "wine")  # if a product matches several
-WHISKEY_EXCLUDE = {"moonshine"}  # whiskey subcategories kept out of the bourbon table
 
 
 def _segments(slug):
@@ -140,8 +139,7 @@ def classify(categories, whiskey_scope="bourbon"):
         path = "/".join(segs)
         if path == "spirits/whiskey/bourbon" or path.startswith("spirits/whiskey/bourbon/"):
             hits.add("bourbon")
-        elif (whiskey_scope == "all_whiskey" and segs[:2] == ["spirits", "whiskey"] and len(segs) > 2
-              and not any(s in WHISKEY_EXCLUDE for s in segs[2:])):
+        elif whiskey_scope == "all_whiskey" and segs[:2] == ["spirits", "whiskey"] and len(segs) > 2:
             hits.add("bourbon")
         if any(any(w in s for w in AGAVE_WORDS) for s in segs) or name in AGAVE_WORDS:
             hits.add("agave")
