@@ -244,6 +244,9 @@ for spirit in TARGETS:
                 "computed_at": now,
             })
 
+# COMMAND ----------
+
+# MAGIC %md
 # MAGIC ### One bottle fills several cells
 # MAGIC A $105 bottle is a tier 2 band 2 win *and* a tier 1 band 4 big win. Summing
 # MAGIC each cell's shortfall independently would buy it twice. So the list is walked
