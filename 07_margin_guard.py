@@ -2,7 +2,7 @@
 # MAGIC %md
 # MAGIC # 07 · Margin guard (hourly)
 # MAGIC
-# MAGIC Watches the house margin and keeps it inside **15–20%** of pull revenue. Runs every
+# MAGIC Watches the house margin and keeps it inside **5–8%** of pull revenue. Runs every
 # MAGIC hour. It never changes the live odds itself: when the floor needs re-weighting it
 # MAGIC writes a **proposal** that an admin approves or rejects on `/admin/odds`, and
 # MAGIC `08_apply_odds_proposal.py` applies the approved ones.
@@ -11,7 +11,7 @@
 # MAGIC
 # MAGIC **Expected margin** — what the live floor (`app.*_weighted`) pays out on average,
 # MAGIC from its weights and bottle values: `1 − Σ(weight × multiple) / Σ weight`, per tier.
-# MAGIC Exact, no luck involved. This is the number the guard **fixes**. Outside 15–20%:
+# MAGIC Exact, no luck involved. This is the number the guard **fixes**. Outside 5–8%:
 # MAGIC 1. Re-weight the current floor with the curve in force (the same `cell_weights()`
 # MAGIC    `04` uses). Shipped bottles leave cells lopsided; often that alone is enough.
 # MAGIC 2. If not, shift probability between the shallow-loss band (0.70–1.00x) and the
@@ -285,14 +285,14 @@ for spirit, tiers in plans.items():
 SYSTEM = (
     "You are the margin analyst for CËLR, a mystery-bottle app where players pay a fixed price "
     "per pull and receive a bottle whose retail value is drawn from weighted odds. The house "
-    "targets a 15–20% margin on pull revenue. Write a short briefing for the owner, who must "
+    "targets a 5–8% margin on pull revenue. Write a short briefing for the owner, who must "
     "approve or reject a proposed odds change. Use ONLY the numbers in the data provided; never "
     "invent or extrapolate figures. Plain language, no hype. Markdown with three short sections: "
     "**What's happening**, **What this change does**, **What it can't fix**. Under 200 words."
 )
 
 def plain_summary(spirit, tiers, recent):
-    lines = [f"**What's happening** — {spirit} floor margin is outside 15–20% in "
+    lines = [f"**What's happening** — {spirit} floor margin is outside 5–8% in "
              f"{len(tiers)} tier(s)."]
     for p in tiers:
         lines.append(f"- Tier {p['tier']} (${p['pull_price']}): {pct(p['margin_now'])} → "

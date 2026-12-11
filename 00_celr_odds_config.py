@@ -13,15 +13,19 @@
 # MAGIC
 # MAGIC The curve is tuned to two targets, both asserted by the self-test at the bottom:
 # MAGIC
-# MAGIC 1. **Expected payout ~0.84x of pull price** — the house keeps ~16% of GMV
-# MAGIC    from the curve alone (target range 10–20% of GMV). Sellback at 100% of
+# MAGIC **Launch curve (Dec 2026).** For launch the house keeps less, to win players
+# MAGIC over: 5–8% instead of the 14–18% it ran before. Go back to the "Before launch"
+# MAGIC curve in History once the player base is there.
+# MAGIC
+# MAGIC 1. **Expected payout ~0.935x of pull price** — the house keeps ~6.5% of GMV
+# MAGIC    from the curve alone (target range 5–8% of GMV). Sellback at 100% of
 # MAGIC    retail inside 2 minutes passes this payout straight through to the player,
 # MAGIC    so this number *is* the house edge for instant sellers.
-# MAGIC 2. **Win rate 25%** — a win every 4 pulls, with 86% of those wins in band 2
+# MAGIC 2. **Win rate 30%** — a win about every 3 pulls, with 80% of those wins in band 2
 # MAGIC    (1.00–1.25x), the band immediately above the loss line — and, inside that
 # MAGIC    band, weighted toward its cheap end (see "Where a bottle sits inside its
-# MAGIC    band"). A typical win on a $50 pull is a $50–$55 bottle: it reads as a win
-# MAGIC    without costing the house much. Big wins (1.6x+) are 1% of pulls.
+# MAGIC    band"). A typical win on a $50 pull is a $50–$55 bottle. Big wins (1.6x+)
+# MAGIC    are 2% of pulls. Most losses are shallow (0.70–1.00x): a deep loss is 7.5%.
 # MAGIC
 # MAGIC ## Where a bottle sits inside its band
 # MAGIC Band probabilities alone don't fix the payout: a band is a dollar *range*, and
@@ -45,6 +49,9 @@
 # MAGIC The source table sums to 99.6%; the missing 0.4% sits in the deep-loss band.
 # MAGIC
 # MAGIC ## History
+# MAGIC Before launch (Oct–Dec 2026): 33/42/21.5/2.5/0.8/0.15/0.05 — 25% win rate,
+# MAGIC ~0.84x payout (16% house edge), margin guard band 15–20%.
+# MAGIC
 # MAGIC Oct 2026: 36.4/39/18.5/3.5/2/0.5/0.1 (24.6% win rate, 0.8935x on midpoints)
 # MAGIC simulated at ~1.0x on the live floor — players were winning big bottles too
 # MAGIC often. Moved probability from the big-win bands into band 2 and added the
@@ -79,14 +86,14 @@ SELLABLE_TIERS = (1, 2, 3, 4, 5)
 # Each tuple: (lo_multiple_inclusive, hi_multiple_exclusive, target_probability).
 # Bands must be contiguous, ascending, and sum to 1.0 — all asserted below.
 ODDS_CURVE = [
-    (0.50, 0.70, 0.3300),  # deep loss        -> $25–$35 on a $50 pull
-    (0.70, 1.00, 0.4200),  # shallow loss     -> $35–$50
+    (0.50, 0.70, 0.0750),  # deep loss        -> $25–$35 on a $50 pull
+    (0.70, 1.00, 0.6250),  # shallow loss     -> $35–$50
     # ---------------------------------------------------------------- win line
-    (1.00, 1.25, 0.2150),  # the win          -> $50–$62   (86% of all wins)
-    (1.25, 1.60, 0.0250),  # good win         -> $62–$80
-    (1.60, 3.00, 0.0080),  # nice win         -> $80–$150
-    (3.00, 8.00, 0.0015),  # big win          -> $150–$400
-    (8.00, 16.00, 0.0005), # grail            -> $400–$800
+    (1.00, 1.25, 0.2400),  # the win          -> $50–$62   (80% of all wins)
+    (1.25, 1.60, 0.0400),  # good win         -> $62–$80
+    (1.60, 3.00, 0.0150),  # nice win         -> $80–$150
+    (3.00, 8.00, 0.0040),  # big win          -> $150–$400
+    (8.00, 16.00, 0.0010), # grail            -> $400–$800
 ]
 
 # Where inside each band the cell's average bottle should sit, as a fraction of
@@ -462,7 +469,7 @@ def expected_multiple():
 # MAGIC %md
 # MAGIC ### Approved curve overrides (margin guard)
 # MAGIC `07_margin_guard.py` watches the house margin hourly and, when a tier's floor
-# MAGIC drifts outside the 15–20% band, proposes shifting a little probability between
+# MAGIC drifts outside the 5–8% band, proposes shifting a little probability between
 # MAGIC the shallow-loss band and the 1.00–1.25x win band **for that spirit and tier**.
 # MAGIC Once an admin approves it on `/admin/odds`, `08_apply_odds_proposal.py` writes
 # MAGIC it to `app.odds_curve_versions` as `status = 'active'`.
@@ -480,11 +487,12 @@ def expected_multiple():
 ODDS_CURVE_TABLE = "prod_celr.app.odds_curve_versions"
 
 # Margin guard limits — shared by 07 (proposing) and here (loading).
-HOUSE_MARGIN_MIN = 0.15          # below this the house is giving too much back
-HOUSE_MARGIN_MAX = 0.20          # above this players are getting a worse deal than designed
-HOUSE_MARGIN_TARGET = 0.175      # where a proposal aims: the middle of the band
+# Launch band (Dec 2026); before launch it was 0.15 / 0.20 / 0.175.
+HOUSE_MARGIN_MIN = 0.05          # below this the house is giving too much back
+HOUSE_MARGIN_MAX = 0.08          # above this players are getting a worse deal than designed
+HOUSE_MARGIN_TARGET = 0.065      # where a proposal aims: the middle of the band
 MIN_WIN_RATE = 0.18              # never propose a tier that wins less often than this
-MAX_WIN_RATE = 0.32
+MAX_WIN_RATE = 0.36
 MAX_DRIFT_PER_BAND = 0.08        # an approved curve stays within 8 points of base, per band
 
 
@@ -532,14 +540,14 @@ else:
 
 # MAGIC %md
 # MAGIC ### Self-test — asserts the two design targets and prints the tier-1 breakdown
-# MAGIC Fails loudly if an edit to `ODDS_CURVE` breaks the 25% win rate or moves the
-# MAGIC payout ratio off the ~0.84x it was tuned to. Widen the tolerances here only
+# MAGIC Fails loudly if an edit to `ODDS_CURVE` breaks the 30% win rate or moves the
+# MAGIC payout ratio off the ~0.935x it was tuned to. Widen the tolerances here only
 # MAGIC deliberately: they are the contract, not a formality.
 
 # COMMAND ----------
 
-TARGET_WIN_RATE = 0.25        # a win every 4 pulls
-TARGET_PAYOUT_MULTIPLE = 0.840    # house keeps ~16% of GMV (target 10–20%)
+TARGET_WIN_RATE = 0.30        # a win about every 3 pulls
+TARGET_PAYOUT_MULTIPLE = 0.935    # house keeps ~6.5% of GMV (launch target 5–8%)
 
 _wr = win_rate()
 _ev = expected_multiple()
@@ -552,7 +560,7 @@ print(f"Big winners (1.6x+): {sum(p for (lo, _hi, p) in ODDS_CURVE if lo >= 1.6)
 print(f"Grail (8x+):         {sum(p for (lo, _hi, p) in ODDS_CURVE if lo >= 8.0) * 100:.2f}%")
 
 assert abs(_wr - TARGET_WIN_RATE) < 0.02, (
-    f"win rate is {_wr:.3f}, target {TARGET_WIN_RATE} — a pull should win about every 4 tries"
+    f"win rate is {_wr:.3f}, target {TARGET_WIN_RATE} — a pull should win about every 3 tries"
 )
 assert abs(_ev - TARGET_PAYOUT_MULTIPLE) < 0.01, (
     f"payout ratio is {_ev:.4f}, target {TARGET_PAYOUT_MULTIPLE} — this curve gives away "

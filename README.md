@@ -58,12 +58,15 @@ every unit's price, name and image from gold before re-weighting.
 
 Tuned to two targets, both asserted in `00_celr_odds_config.py`:
 
-- **~0.84x payout** — the house keeps ~16% of GMV from the curve (target
-  10–20%). Instant sellback pays 100% of retail, so this is the edge on an
+Launch curve (Dec 2026): the house keeps less for now to win players over.
+Before launch it was ~0.84x / 16% edge / 25% win rate (see History in `00`).
+
+- **~0.935x payout** — the house keeps ~6.5% of GMV from the curve (target
+  5–8%). Instant sellback pays 100% of retail, so this is the edge on an
   instant seller.
-- **25% win rate** — a bottle worth at least the pull price every 4 pulls,
-  with 86% of those wins in band 2 (1.00–1.25x par), the band immediately above
-  the loss line. Big wins (1.6x+) are 1% of pulls, grails (8x+) 0.05%.
+- **30% win rate** — a bottle worth at least the pull price about every 3 pulls,
+  with 80% of those wins in band 2 (1.00–1.25x par), the band immediately above
+  the loss line. Big wins (1.6x+) are 2% of pulls, grails (8x+) 0.1%.
 
 Inside each band, weight is split by value (`cell_weights()`): cheaper bottles
 are drawn more often, so a cell averages `BAND_TARGET_POSITION` of the way up its
@@ -101,7 +104,7 @@ every enrichment run and the whole spent pool would look fresh.
 
 ## Margin guard
 
-Keeps the house margin inside **15–20%** of pull revenue, with a human approving
+Keeps the house margin inside **5–8%** of pull revenue (launch band; 15–20% before), with a human approving
 every odds change.
 
 - **Expected margin**: what the live floor pays on average, from its weights.
