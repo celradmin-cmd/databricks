@@ -7,7 +7,7 @@
 #     secrets   DATABRICKS_CLIENT_ID / DATABRICKS_CLIENT_SECRET  (a service principal's OAuth secret)
 #   "prod" also
 #     variable  BUNDLE_VAR_prod_service_principal  (application id prod jobs run as)
-#     variable  BUNDLE_VAR_failure_emails          (JSON list, e.g. ["ops@example.com"])
+#     variable  BUNDLE_VAR_failure_emails          (addresses, comma-separated or a JSON list)
 #   Add required reviewers to "prod" if a human should approve each prod deploy.
 
 name: Deploy Databricks bundle
@@ -41,8 +41,13 @@ jobs:
           FAILURE_EMAILS: ${{ vars.BUNDLE_VAR_failure_emails || '[]' }}
         run: |
           mkdir -p ".databricks/bundle/$TARGET"
-          jq -n --argjson emails "$FAILURE_EMAILS" '{failure_emails: $emails}' \
+          # Accepts a JSON list (["a@x.com"]) or plain comma-separated addresses.
+          if ! emails=$(jq -ce 'if type == "array" then . else error end' <<<"$FAILURE_EMAILS" 2>/dev/null); then
+            emails=$(jq -Rc 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))' <<<"$FAILURE_EMAILS")
+          fi
+          jq -n --argjson emails "$emails" '{failure_emails: $emails}' \
             > ".databricks/bundle/$TARGET/variable-overrides.json"
+          echo "failure emails: $emails"
       - name: Validate
         run: databricks bundle validate -t "$TARGET"
       - name: Deploy
