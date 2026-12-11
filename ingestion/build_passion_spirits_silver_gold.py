@@ -6,9 +6,9 @@
 # MAGIC
 # MAGIC | Layer | Table | Grain |
 # MAGIC |---|---|---|
-# MAGIC | bronze | `passion_spirits_{bourbon,agave,wine,whiskey}` | current state, one row per SKU (the loader) |
+# MAGIC | bronze | `passion_spirits_{whiskey,agave,wine}` | current state, one row per SKU (the loader) |
 # MAGIC | bronze | `passion_spirits_snapshots` | append-only, one row per SKU per load (the loader) |
-# MAGIC | silver | `bottles` | one conformed row per SKU across all four spirits (`app.*` shows whiskey as bourbon: one cask) |
+# MAGIC | silver | `bottles` | one conformed row per SKU across all three spirits (`app.*` shows whiskey as `bourbon`, the app's id for its whiskey cask) |
 # MAGIC | silver | `bottle_price_history` | one row per price change per SKU, with `valid_from` / `valid_to` |
 # MAGIC | gold | `bottle_details` | what the app shows on "Bottle details" |
 # MAGIC | gold | `bottle_value_history` | one point per price change: what the app charts as "Value history" |
@@ -43,10 +43,11 @@ dbutils.widgets.text("app_schema", "app")
 CATALOG = dbutils.widgets.get("catalog")
 BRONZE, SILVER, GOLD, APP = (f"{CATALOG}.{dbutils.widgets.get(k)}"
                              for k in ("bronze_schema", "silver_schema", "gold_schema", "app_schema"))
-# whiskey = non-bourbon whiskey (scotch, single malt, rye, ...). It shares the app's
-# bourbon cask with bourbon (01 puts both in gold.bourbon_catalog), so the app.* views
-# show it as spirit 'bourbon': the app's bottle_details only takes bourbon/agave/wine.
-SPIRITS = ("bourbon", "agave", "wine", "whiskey")
+# whiskey = all whiskey, bourbon included. The app's id for that cask is still 'bourbon'
+# (01 writes it to gold.bourbon_catalog; the app's bottle_details only takes bourbon/agave/wine),
+# so the app.* views show it as 'bourbon'. bronze.passion_spirits_bourbon is from before
+# whiskey was one group: it is no longer loaded, so it is not read (its rows would go stale).
+SPIRITS = ("whiskey", "agave", "wine")
 APP_SPIRIT_SQL = "CASE WHEN spirit = 'whiskey' THEN 'bourbon' ELSE spirit END AS spirit"
 print(f"catalog={CATALOG}")
 

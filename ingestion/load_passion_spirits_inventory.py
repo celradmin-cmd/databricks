@@ -9,17 +9,16 @@
 # MAGIC
 # MAGIC | Table | What |
 # MAGIC |---|---|
-# MAGIC | `bronze.passion_spirits_bourbon` | one row per SKU in a bourbon category |
+# MAGIC | `bronze.passion_spirits_whiskey` | one row per SKU in any whiskey category: bourbon, rye, scotch, single malt, … (not moonshine) |
 # MAGIC | `bronze.passion_spirits_agave` | one row per SKU in a tequila / mezcal / agave category |
 # MAGIC | `bronze.passion_spirits_wine` | one row per SKU in a wine category |
-# MAGIC | `bronze.passion_spirits_whiskey` | one row per SKU in any other whiskey category (scotch, single malt, …; not moonshine). For sizing only: nothing downstream reads it |
 # MAGIC | `bronze.passion_spirits_categories` | every category seen, with product counts and which table it feeds |
 # MAGIC | `bronze.passion_spirits_image_manifest` | one row per product image: S3 key, size, detected background |
 # MAGIC
 # MAGIC ## Why the whole catalog, not `?category=`
 # MAGIC The API has no category list, and `category=<id>` skips products assigned only to a
 # MAGIC subcategory. So every page is pulled and each product is classified from the category
-# MAGIC slugs embedded in it (`spirits/whiskey/bourbon`, `…/tequila…`, `wine/…`). Check
+# MAGIC slugs embedded in it (`spirits/whiskey/…`, `…/tequila…`, `wine/…`). Check
 # MAGIC `passion_spirits_categories` after the first run: rows with `feeds = null` were not
 # MAGIC matched, so adjust `AGAVE_WORDS` / `WINE_ROOTS` below if a category is missing.
 # MAGIC Products with **no** product-type category (empty, or white-label only) fall back to
@@ -71,8 +70,6 @@ dbutils.widgets.text("api_base_url", "https://api.passionspirits.com", "API base
 dbutils.widgets.text("secret_scope", "passion-spirits", "Secret scope holding the API key")
 dbutils.widgets.text("secret_key", "store-inventory-key", "Secret key name of the API key")
 dbutils.widgets.text("max_pages", "0", "Stop after N pages (0 = all; for testing)")
-dbutils.widgets.dropdown("whiskey_scope", "bourbon", ["bourbon", "all_whiskey"],
-                         "Bourbon table: bourbon categories only, or every whiskey")
 dbutils.widgets.text("bucket", "celr-dev-web-bottle-images-652816804147", "Image S3 bucket (prod: celr-prod-web-bottle-images-652816804147)")
 dbutils.widgets.text("cdn_base", "https://dev.thecelr.com", "Public base URL that serves /images/* (prod: https://thecelr.com)")
 dbutils.widgets.text("aws_region", "us-east-1", "AWS region of the bucket")
@@ -89,7 +86,6 @@ API_BASE       = dbutils.widgets.get("api_base_url").rstrip("/")
 SECRET_SCOPE   = dbutils.widgets.get("secret_scope")
 SECRET_KEY     = dbutils.widgets.get("secret_key")
 MAX_PAGES      = int(dbutils.widgets.get("max_pages") or 0)
-WHISKEY_SCOPE  = dbutils.widgets.get("whiskey_scope")
 BUCKET         = dbutils.widgets.get("bucket").strip()
 CDN_BASE       = dbutils.widgets.get("cdn_base").rstrip("/")
 REGION         = dbutils.widgets.get("aws_region")
@@ -101,15 +97,15 @@ OVERWRITE_IMGS = dbutils.widgets.get("overwrite_images") == "true"
 DRY_RUN        = dbutils.widgets.get("dry_run") == "true"
 
 T = lambda name: f"{CATALOG}.{BRONZE}.passion_spirits_{name}"
-# `whiskey` holds non-bourbon whiskey (scotch, single malt, rye, ...) for sizing only:
-# build_passion_spirits_silver_gold.py doesn't read it, so it never reaches the app.
-SPIRIT_TABLES  = {s: T(s) for s in ("bourbon", "agave", "wine", "whiskey")}
+# All whiskey (bourbon included) is one group. bronze.passion_spirits_bourbon is from before
+# that and is no longer written or read.
+SPIRIT_TABLES  = {s: T(s) for s in ("whiskey", "agave", "wine")}
 CATEGORY_TABLE = T("categories")
 MANIFEST_TABLE = T("image_manifest")
 ENDPOINT       = f"{API_BASE}/api/products/external/store-inventory"
 
 print(f"endpoint={ENDPOINT}\ntables={list(SPIRIT_TABLES.values())}\nbucket={BUCKET} cdn={CDN_BASE}\n"
-      f"whiskey_scope={WHISKEY_SCOPE} max_pages={MAX_PAGES or 'all'} download_images={DOWNLOAD_IMGS} "
+      f"max_pages={MAX_PAGES or 'all'} download_images={DOWNLOAD_IMGS} "
       f"dry_run={DRY_RUN}")
 
 # COMMAND ----------
@@ -124,7 +120,7 @@ import hashlib, html, json, re
 
 AGAVE_WORDS = {"tequila", "mezcal", "agave", "sotol", "raicilla", "bacanora"}
 WINE_ROOTS  = {"wine", "wines"}
-SPIRIT_PRIORITY = ("agave", "bourbon", "wine", "whiskey")  # if a product matches several
+SPIRIT_PRIORITY = ("agave", "whiskey", "wine")  # if a product matches several
 WHISKEY_EXCLUDE = {"moonshine"}  # whiskey subcategories not loaded at all
 
 
@@ -132,7 +128,7 @@ def _segments(slug):
     return [s for s in (slug or "").lower().strip("/").split("/") if s]
 
 
-def classify(categories, whiskey_scope="bourbon"):
+def classify(categories):
     """Return (spirit or None, all spirits matched) from a product's categories."""
     hits = set()
     for c in categories or []:
@@ -140,12 +136,9 @@ def classify(categories, whiskey_scope="bourbon"):
         name = (c.get("name") or "").strip().lower()
         if not segs and not name:
             continue
-        path = "/".join(segs)
-        if path == "spirits/whiskey/bourbon" or path.startswith("spirits/whiskey/bourbon/"):
-            hits.add("bourbon")
-        elif (segs[:2] == ["spirits", "whiskey"] and len(segs) > 2
-              and not any(x in WHISKEY_EXCLUDE for x in segs[2:])):
-            hits.add("bourbon" if whiskey_scope == "all_whiskey" else "whiskey")
+        if (segs[:2] == ["spirits", "whiskey"] and len(segs) > 2
+                and not any(x in WHISKEY_EXCLUDE for x in segs[2:])):
+            hits.add("whiskey")
         if any(any(w in s for w in AGAVE_WORDS) for s in segs) or name in AGAVE_WORDS:
             hits.add("agave")
         if (segs and segs[0] in WINE_ROOTS) or name in WINE_ROOTS:
@@ -155,7 +148,8 @@ def classify(categories, whiskey_scope="bourbon"):
 
 
 _NAME_RULES = (("agave", re.compile(r"\b(tequila|mezcal|agave|sotol|raicilla|bacanora)\b", re.I)),
-               ("bourbon", re.compile(r"\bbourbon\b", re.I)),
+               # only "bourbon": "whiskey" in free text also catches liqueurs, glassware, ...
+               ("whiskey", re.compile(r"\bbourbon\b", re.I)),
                ("wine", re.compile(r"\b(wine|cabernet|merlot|pinot|chardonnay|sauvignon|zinfandel|syrah|"
                                    r"malbec|riesling|champagne|prosecco|ros[ée]|bordeaux|burgundy|rioja)\b", re.I)))
 
@@ -235,9 +229,9 @@ def _under(categories, prefix):
                    if (c.get("slug") or "").startswith(p) and (c.get("name") or "").strip()})
 
 
-def flatten_product(p, whiskey_scope="bourbon"):
+def flatten_product(p):
     cats = [{"id": c.get("id"), "name": c.get("name"), "slug": c.get("slug")} for c in p.get("categories") or []]
-    spirit, matched = classify(cats, whiskey_scope)
+    spirit, matched = classify(cats)
     imgs = p.get("images") or {}
     thumb, life = imgs.get("thumbnail") or {}, imgs.get("lifestyle") or {}
     has_type_cat = any((c["slug"] or "").split("/")[0] in ("spirits", "wine", "wines") for c in cats)
@@ -374,7 +368,7 @@ print(f"\npulled {len(products)} rows, {len(seen)} unique SKUs (API total={total
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 3. Classify into bourbon / agave / wine
+# MAGIC ## 3. Classify into whiskey / agave / wine
 
 # COMMAND ----------
 
@@ -384,7 +378,7 @@ rows = {s: [] for s in SPIRIT_TABLES}
 unclassified = 0
 cat_counts, cat_info, cat_feeds = Counter(), {}, defaultdict(Counter)
 for p in seen.values():
-    spirit, row = flatten_product(p, WHISKEY_SCOPE)
+    spirit, row = flatten_product(p)
     for c in row["categories"]:
         cat_counts[c["id"]] += 1
         cat_info[c["id"]] = c
@@ -399,7 +393,7 @@ for p in seen.values():
 for s, r in rows.items():
     print(f"{s:8} {len(r):6} products   in stock: {sum(x['is_in_stock'] for x in r):6}   "
           f"orderable: {sum(x['is_orderable'] for x in r):6}")
-print(f"{'other':8} {unclassified:6} products (not wine/bourbon/agave — not loaded)")
+print(f"{'other':8} {unclassified:6} products (not whiskey/agave/wine — not loaded)")
 
 categories = [{
     "category_id": cid, "name": cat_info[cid]["name"], "slug": cat_info[cid]["slug"],

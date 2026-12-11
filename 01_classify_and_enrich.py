@@ -72,7 +72,8 @@ import uuid
 import pandas as pd
 from pyspark.sql import functions as F
 
-# Bourbon and other whiskey share the app's bourbon cask (gold.bourbon_catalog).
+# All whiskey (bourbon included) is the app's whiskey cask, whose id is still 'bourbon'
+# (gold.bourbon_catalog). 'bourbon' rows are from before the loader made whiskey one group.
 SPIRIT_CATEGORY = {"bourbon": "WHISKEY", "whiskey": "WHISKEY", "agave": "AGAVE"}
 
 def unit_serial(sku, unit_no):
@@ -83,7 +84,9 @@ silver = (spark.table(SILVER_BOTTLES)
     .where(F.col("spirit").isin(list(SPIRIT_CATEGORY)) & F.col("value").isNotNull())
     # A few liqueurs, rums and cocktails also carry a whiskey tag: their own type
     # (product_type_path) says what they are, so only real whiskey joins the cask.
-    .where((F.col("spirit") != "whiskey") | F.col("product_type_path").startswith("spirits/whiskey/"))
+    # No type path = matched by name ("bourbon"), which the loader already vetted.
+    .where((F.col("spirit") != "whiskey") | F.col("product_type_path").isNull()
+           | F.col("product_type_path").startswith("spirits/whiskey/"))
     .select("sku", "spirit", "name", "distillery", "description",
             F.col("value").cast("double").alias("retail_value"), "image_url",
             "inventory_quantity")
