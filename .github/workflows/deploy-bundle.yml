@@ -31,10 +31,18 @@ jobs:
       DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
       DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
       BUNDLE_VAR_prod_service_principal: ${{ vars.BUNDLE_VAR_prod_service_principal }}
-      BUNDLE_VAR_failure_emails: ${{ vars.BUNDLE_VAR_failure_emails || '[]' }}
     steps:
       - uses: actions/checkout@v4
       - uses: databricks/setup-cli@main
+      # failure_emails is a list, and the CLI takes list variables only from this
+      # file, not from BUNDLE_VAR_* environment variables.
+      - name: Variable overrides
+        env:
+          FAILURE_EMAILS: ${{ vars.BUNDLE_VAR_failure_emails || '[]' }}
+        run: |
+          mkdir -p ".databricks/bundle/$TARGET"
+          jq -n --argjson emails "$FAILURE_EMAILS" '{failure_emails: $emails}' \
+            > ".databricks/bundle/$TARGET/variable-overrides.json"
       - name: Validate
         run: databricks bundle validate -t "$TARGET"
       - name: Deploy
