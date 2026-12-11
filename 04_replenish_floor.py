@@ -529,7 +529,8 @@ def verify(floor_df, spirit):
         tier_total = sum(w for (tt, _b), (w, _n) in band_totals.items() if tt == t)
         payout = floor_payout(payout_by_tier.get(t, []))
         payout_txt = f"{payout:.3f}x" if payout is not None else "n/a"
-        payout_flag = "OK" if payout is not None and payout <= TARGET_PAYOUT_MULTIPLE + 0.02 else "!!"
+        payout_flag = ("OK" if payout is not None
+                       and abs(payout - TARGET_PAYOUT_MULTIPLE) <= HOUSE_MARGIN_TOLERANCE else "!!")
         if payout_flag == "!!":
             ok = False
         print(f"\n  Tier {t} (${TIER_PRICE[t]}) — total weight {tier_total}, "
@@ -545,17 +546,20 @@ def verify(floor_df, spirit):
             depth = "" if n >= want else f"  SHORT {want - n}"
             # The cell's weighted-average multiple vs. where cell_weights() aims it.
             # "HIGH" = even the cheapest bottles here sit above the band target, so
-            # weighting can't bring it down — this cell is what's lifting the payout.
-            # Fix by stocking cheaper in-band bottles (band_target_value).
+            # weighting can't bring it down — this cell is lifting the payout. "LOW" =
+            # even the priciest sit below it — this cell is holding the payout down.
+            # Fix by stocking in-band bottles on the other side (band_target_value).
             avg = floor_payout(payout_by_cell.get((t, b), []))
             tgt_m = band_target_multiple(b)
-            avg_txt = (f"avg {avg:5.2f}x / aim {tgt_m:5.2f}x"
-                       + ("  HIGH" if avg > tgt_m + 0.02 else "      ")) if avg is not None else " " * 30
+            avg_flag = "  HIGH" if avg is not None and avg > tgt_m + 0.02 else (
+                       "  LOW " if avg is not None and avg < tgt_m - 0.02 else "      ")
+            avg_txt = (f"avg {avg:5.2f}x / aim {tgt_m:5.2f}x" + avg_flag) if avg is not None else " " * 30
             print(f"    band{b}: target {tgt:5.2f}%  actual {pct:5.2f}%  {avg_txt}  "
                   f"({n:>3} bottles / want {want:>3}){depth} {flag}")
     print("\n  Curve and payout match ODDS_CURVE." if ok else
-          "\n  !! Curve or payout does NOT match ODDS_CURVE — a payout over design means "
-          "cells are stocked above their band targets (buy toward band_target_value); "
+          "\n  !! Curve or payout does NOT match ODDS_CURVE / the margin target — a payout off "
+          "design means HIGH or LOW cells can't reach their band targets (buy toward "
+          "band_target_value); "
           "investigate before the next sync.")
     return band_totals
 

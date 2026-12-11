@@ -11,58 +11,61 @@
 # MAGIC par**. Below 1.0x the player got back less retail than they paid: that is a
 # MAGIC loss. At or above 1.0x it is a win.
 # MAGIC
-# MAGIC The curve is tuned to two targets, both asserted by the self-test at the bottom:
+# MAGIC **Odds and house margin are set separately (Dec 2026).**
 # MAGIC
-# MAGIC **Launch curve (Dec 2026).** For launch the house keeps less, to win players
-# MAGIC over: 5–8% instead of the 14–18% it ran before. Go back to the "Before launch"
-# MAGIC curve in History once the player base is there.
+# MAGIC 1. **Odds are fixed.** `ODDS_CURVE` is the market-standard outcomes table
+# MAGIC    (37 / 38 / 22 / 2.2 over the same multiples of par): 24.2% win rate. This is
+# MAGIC    what players are told and it does not move when the margin moves. Nothing
+# MAGIC    automatic changes it: the margin guard (`07`) re-weights, it never re-odds.
+# MAGIC 2. **The house margin is one number**, `HOUSE_MARGIN_TARGET` (default 7%).
+# MAGIC    Change it on `/admin/odds` (or add a row to `app.house_margin_targets`) and
+# MAGIC    `08_apply_odds_proposal.py` re-weights both floors and syncs the app.
+# MAGIC    Allowed range `HOUSE_MARGIN_RANGE`.
 # MAGIC
-# MAGIC 1. **Expected payout ~0.935x of pull price** — the house keeps ~6.5% of GMV
-# MAGIC    from the curve alone (target range 5–8% of GMV). Sellback at 100% of
-# MAGIC    retail inside 2 minutes passes this payout straight through to the player,
-# MAGIC    so this number *is* the house edge for instant sellers.
-# MAGIC 2. **Win rate 30%** — a win about every 3 pulls, with 80% of those wins in band 2
-# MAGIC    (1.00–1.25x), the band immediately above the loss line — and, inside that
-# MAGIC    band, weighted toward its cheap end (see "Where a bottle sits inside its
-# MAGIC    band"). A typical win on a $50 pull is a $50–$55 bottle. Big wins (1.6x+)
-# MAGIC    are 2% of pulls. Most losses are shallow (0.70–1.00x): a deep loss is 7.5%.
+# MAGIC ## How the margin moves without moving the odds
+# MAGIC A band is a dollar *range*. Its probability says how often a pull lands in
+# MAGIC it; which bottles inside it get drawn — the cheap end or the pricey end —
+# MAGIC decides what it pays out. `cell_weights()` keeps each cell's total weight at
+# MAGIC exactly its band probability and tilts weight inside the cell until the cell
+# MAGIC averages `band_target_position()` of the way up its band. That position is
+# MAGIC solved from `HOUSE_MARGIN_TARGET`: payout is linear in it, so
 # MAGIC
-# MAGIC ## Where a bottle sits inside its band
-# MAGIC Band probabilities alone don't fix the payout: a band is a dollar *range*, and
-# MAGIC if every bottle in it is drawn equally often, the band pays out at whatever the
-# MAGIC stocked bottles happen to average. Floors stocked toward the top of their bands
-# MAGIC ran ~1.0x payout against a 0.89x design (Oct 2026 simulation), because the old
-# MAGIC design math assumed every band paid out at its midpoint and nothing checked.
+# MAGIC     position = (1 − margin − Σ p·lo) / Σ p·(hi − lo)
 # MAGIC
-# MAGIC So `cell_weights()` sets each bottle's weight from its value, not just the
-# MAGIC cell's bottle count: a cell's total weight is still exactly its band
-# MAGIC probability, but inside the cell cheaper bottles are drawn more often, until the
-# MAGIC cell's average multiple is down at `BAND_TARGET_POSITION` (20% of the way up a
-# MAGIC win band, the middle of a loss band). Every builder prints the floor's real,
-# MAGIC weight-and-value payout per tier (`floor_payout()`) next to this design target.
+# MAGIC On this curve: 0% of the way up → 26.8% margin, 22% → 20%, 49% → 12%,
+# MAGIC 65% → 7%, 100% → −3.6%. Every band uses the same position, so stock
+# MAGIC should be bought around `band_target_value()` in every band.
+# MAGIC
+# MAGIC The position is a *design* target: a cell can only reach it if it holds
+# MAGIC bottles on both sides of it. `floor_payout()` (printed by every builder) and
+# MAGIC the margin guard measure what the stocked floor really pays.
 # MAGIC
 # MAGIC ## Where the shape comes from
-# MAGIC The probabilities follow a market-standard outcomes table (36/39/22/2/0.5/0.1
-# MAGIC over the same multiples of par), which on its own runs ~7.9% house edge. Its
-# MAGIC 1.00–1.60x band is split here at 1.25x (18.5% / 3.5%) so most wins land at
-# MAGIC the cheap end of that range; that split is what lifts the edge to ~10.7%.
-# MAGIC The source table sums to 99.6%; the missing 0.4% sits in the deep-loss band.
+# MAGIC The source table is 37 / 38 / 22 / 2.2 (0.50–0.70x / 0.70–1.00x / 1.00–1.60x /
+# MAGIC 1.60x+) and sums to 99.2%; the missing 0.8% sits in the deep-loss band. Its
+# MAGIC 1.00–1.60x bucket is split here at 1.25x (18.5% / 3.5%) and its 1.60x+ bucket
+# MAGIC 1.6 / 0.5 / 0.1 across the three tail bands. The app's tier page merges the
+# MAGIC 1.00–1.60x bands back together, so players see the source table.
 # MAGIC
 # MAGIC ## History
+# MAGIC Launch curve (Dec 2026, before odds and margin were split):
+# MAGIC 7.5/62.5/24/4/1.5/0.4/0.1 — 30% win rate, ~0.935x payout (6.5% edge), with
+# MAGIC cells weighted to mid-band for losses and 20% up for wins. Margin was changed
+# MAGIC by the guard moving probability between bands, i.e. by changing the odds.
+# MAGIC
 # MAGIC Before launch (Oct–Dec 2026): 33/42/21.5/2.5/0.8/0.15/0.05 — 25% win rate,
 # MAGIC ~0.84x payout (16% house edge), margin guard band 15–20%.
 # MAGIC
 # MAGIC Oct 2026: 36.4/39/18.5/3.5/2/0.5/0.1 (24.6% win rate, 0.8935x on midpoints)
-# MAGIC simulated at ~1.0x on the live floor — players were winning big bottles too
-# MAGIC often. Moved probability from the big-win bands into band 2 and added the
-# MAGIC in-band value weighting above.
+# MAGIC simulated at ~1.0x on the live floor — cells were drawn evenly, so floors
+# MAGIC stocked toward the top of their bands paid out far above design. That is why
+# MAGIC weights are set inside the cell by value.
 # MAGIC
 # MAGIC Before that, a curve of 29.2/30.8/31.8/5/2/0.9/0.3 ran a 40% win rate at 0.9975x
-# MAGIC payout: no house edge. A 30 x $1k session finished ahead 34% of the time; on
-# MAGIC this curve it finishes ahead ~12% of the time, median net about -$4k.
+# MAGIC payout: no house edge.
 # MAGIC
-# MAGIC Everything below is the *only* place you tune odds. Change a number here and
-# MAGIC every notebook follows. Re-run the self-test after any edit.
+# MAGIC Everything below is the *only* place odds and margin are set. Change a number
+# MAGIC here and every notebook follows. Re-run the self-test after any edit.
 
 # COMMAND ----------
 
@@ -86,22 +89,15 @@ SELLABLE_TIERS = (1, 2, 3, 4, 5)
 # Each tuple: (lo_multiple_inclusive, hi_multiple_exclusive, target_probability).
 # Bands must be contiguous, ascending, and sum to 1.0 — all asserted below.
 ODDS_CURVE = [
-    (0.50, 0.70, 0.0750),  # deep loss        -> $25–$35 on a $50 pull
-    (0.70, 1.00, 0.6250),  # shallow loss     -> $35–$50
+    (0.50, 0.70, 0.3780),  # deep loss        -> $25–$35 on a $50 pull   (37% + the table's missing 0.8%)
+    (0.70, 1.00, 0.3800),  # shallow loss     -> $35–$50
     # ---------------------------------------------------------------- win line
-    (1.00, 1.25, 0.2400),  # the win          -> $50–$62   (80% of all wins)
-    (1.25, 1.60, 0.0400),  # good win         -> $62–$80
-    (1.60, 3.00, 0.0150),  # nice win         -> $80–$150
-    (3.00, 8.00, 0.0040),  # big win          -> $150–$400
-    (8.00, 16.00, 0.0010), # grail            -> $400–$800
+    (1.00, 1.25, 0.1850),  # the win          -> $50–$62   } the table's 22%
+    (1.25, 1.60, 0.0350),  # good win         -> $62–$80   }
+    (1.60, 3.00, 0.0160),  # nice win         -> $80–$150  } the table's 2.2%
+    (3.00, 8.00, 0.0050),  # big win          -> $150–$400 }
+    (8.00, 16.00, 0.0010), # grail            -> $400–$800 }
 ]
-
-# Where inside each band the cell's average bottle should sit, as a fraction of
-# the way from the band's low edge to its high edge (0 = cheapest, 1 = priciest).
-# cell_weights() tilts weight toward cheaper bottles until the cell averages here.
-# Loss bands sit mid-band; win bands sit low, so a win is usually a bottle just
-# over what the player paid rather than one near the top of the range.
-BAND_TARGET_POSITION = [0.50, 0.50, 0.20, 0.20, 0.20, 0.20, 0.20]
 
 # Weights are integers so the pull selector stays simple. SCALE = the total weight
 # budget a single tier's curve is divided into. With a shared ~1,000-bottle pool, a
@@ -142,8 +138,74 @@ assert any(lo == 1.0 for (lo, _hi, _p) in ODDS_CURVE), (
     "win_rate() becomes meaningless"
 )
 assert set(SELLABLE_TIERS) <= set(TIER_PRICE), "SELLABLE_TIERS references a tier with no price"
-assert len(BAND_TARGET_POSITION) == len(ODDS_CURVE), "one BAND_TARGET_POSITION per band"
-assert all(0.0 <= f <= 1.0 for f in BAND_TARGET_POSITION), "BAND_TARGET_POSITION is a 0-1 fraction"
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### House margin — the knob
+# MAGIC `HOUSE_MARGIN_TARGET` is the newest row in `app.house_margin_targets`, or
+# MAGIC `HOUSE_MARGIN_DEFAULT` while that table is empty or missing. `/admin/odds` adds
+# MAGIC rows; `08_apply_odds_proposal.py` re-weights the floors for the newest one. The
+# MAGIC odds above never change with it — only where inside each band the draws land.
+
+# COMMAND ----------
+
+HOUSE_MARGIN_DEFAULT = 0.07        # launch target (Dec 2026)
+HOUSE_MARGIN_RANGE = (0.03, 0.20)  # what /admin/odds and the table may set; outside it is refused
+HOUSE_MARGIN_TOLERANCE = 0.015     # the guard acts when a floor's expected margin is off target by more
+HOUSE_MARGIN_TABLE = "prod_celr.app.house_margin_targets"
+
+
+def band_target_position(margin=None):
+    """How far up every band (0 = its cheap edge, 1 = its pricey edge) the weighted
+    cells must average for the floor to keep `margin` of pull revenue. Payout is
+    linear in the position, so this is solved exactly, not searched."""
+    m = HOUSE_MARGIN_TARGET if margin is None else margin
+    floor_ev = sum(p * lo for (lo, _hi, p) in ODDS_CURVE)
+    per_unit = sum(p * (hi - lo) for (lo, hi, p) in ODDS_CURVE)
+    pos = (1.0 - m - floor_ev) / per_unit
+    if not 0.0 <= pos <= 1.0:
+        raise ValueError(
+            f"a {m:.1%} house margin is out of reach of these odds: it needs draws {pos:.0%} of "
+            f"the way up every band. Reachable: {1 - floor_ev - per_unit:.1%} to {1 - floor_ev:.1%}.")
+    return pos
+
+
+def _validate_house_margin(m):
+    lo, hi = HOUSE_MARGIN_RANGE
+    if not lo - 1e-9 <= m <= hi + 1e-9:
+        raise ValueError(f"house margin {m:.2%} is outside the allowed {lo:.0%}–{hi:.0%}")
+    band_target_position(m)   # and reachable on this curve
+
+
+def _load_house_margin_target():
+    """(margin, source) — the newest row in HOUSE_MARGIN_TABLE, else the default."""
+    try:
+        rows = spark.sql(f"SELECT target_margin, set_by, CAST(set_at AS STRING) AS set_at "
+                         f"FROM {HOUSE_MARGIN_TABLE} ORDER BY set_at DESC LIMIT 1").collect()
+    except Exception as e:
+        if "TABLE_OR_VIEW_NOT_FOUND" in str(e):
+            return HOUSE_MARGIN_DEFAULT, "default (no house_margin_targets table yet)"
+        raise
+    if not rows:
+        return HOUSE_MARGIN_DEFAULT, "default (house_margin_targets is empty)"
+    m = float(rows[0]["target_margin"])
+    _validate_house_margin(m)
+    return m, f"{HOUSE_MARGIN_TABLE}, set {rows[0]['set_at']} by {rows[0]['set_by']}"
+
+
+_validate_house_margin(HOUSE_MARGIN_DEFAULT)
+HOUSE_MARGIN_TARGET, HOUSE_MARGIN_SOURCE = _load_house_margin_target()
+HOUSE_MARGIN_MIN = max(0.0, HOUSE_MARGIN_TARGET - HOUSE_MARGIN_TOLERANCE)
+HOUSE_MARGIN_MAX = HOUSE_MARGIN_TARGET + HOUSE_MARGIN_TOLERANCE
+
+# Where inside each band a weighted cell should average (0 = cheapest edge,
+# 1 = priciest). One position for every band, solved from the margin target.
+BAND_TARGET_POSITION = [band_target_position()] * len(ODDS_CURVE)
+
+print(f"House margin target {HOUSE_MARGIN_TARGET:.2%} ({HOUSE_MARGIN_SOURCE}) -> cells weighted "
+      f"{BAND_TARGET_POSITION[0]:.0%} of the way up their bands; guard band "
+      f"{HOUSE_MARGIN_MIN:.1%}–{HOUSE_MARGIN_MAX:.1%}")
 
 # COMMAND ----------
 
@@ -226,18 +288,21 @@ def cell_weights(band_idx, multiples, prob=None):
     probability is exactly what the curve says, the same guarantee
     weight_for_band() gives. What changes is the split inside the cell:
     exponential tilting, w_i ~ exp(-theta * position_i), with theta found by
-    bisection so the cell's weighted-average multiple comes down to
-    band_target_multiple(). Cheaper bottles get more weight, pricier ones less.
+    bisection so the cell's weighted-average multiple lands on
+    band_target_multiple(). A cell that averages above its target leans toward
+    its cheaper bottles (theta > 0); one that averages below leans toward its
+    pricier ones (theta < 0). Raising HOUSE_MARGIN_TARGET pulls every target
+    down, lowering it pushes every target up — the band probabilities, i.e. the
+    odds, are the same either way.
 
-    If the cell already averages at or below the target, the split stays even
-    (theta = 0) — it never tilts toward expensive bottles. If every bottle sits
-    above the target, theta tops out and the cheapest bottles carry most of the
-    weight. Every bottle keeps a weight of at least 1, so nothing on the floor is
-    undrawable.
+    If the target is beyond what the cell's bottles can reach (every bottle is
+    above it, or every bottle is below it), theta tops out and the nearest
+    bottles carry almost all the weight; the floor then pays out off target and
+    floor_payout() / the margin guard show by how much. Every bottle keeps a
+    weight of at least 1, so nothing on the floor is undrawable.
 
-    `prob` is the band's probability for the cell's tier — pass
-    `target_prob(band_idx, tier, spirit)` so an approved margin-guard curve is
-    honoured. Omitted, it falls back to the base ODDS_CURVE."""
+    `prob` is the band's probability for the cell's tier (target_prob()).
+    Omitted, it is the ODDS_CURVE probability."""
     import math
     n = len(multiples)
     if n == 0:
@@ -249,26 +314,29 @@ def cell_weights(band_idx, multiples, prob=None):
     pos = [min(max((m - lo) / span, 0.0), 1.0) for m in multiples]
 
     def shares(theta):
-        raw = [math.exp(-theta * x) for x in pos]
+        top = max(-theta * x for x in pos)          # subtract the max: no overflow either way
+        raw = [math.exp(-theta * x - top) for x in pos]
         tot = sum(raw)
         return [r / tot for r in raw]
 
     def mean(theta):
         return sum(s * m for s, m in zip(shares(theta), multiples))
 
-    theta = 0.0
-    if mean(0.0) > target:
-        lo_t, hi_t = 0.0, 60.0    # exp(-60) ~ 1e-26: past here the split stops changing
-        if mean(hi_t) > target:
-            theta = hi_t
-        else:
-            for _ in range(60):
-                mid = (lo_t + hi_t) / 2
-                if mean(mid) > target:
-                    lo_t = mid
-                else:
-                    hi_t = mid
-            theta = hi_t
+    # mean() falls as theta rises. +-60: exp(-60) ~ 1e-26, past it the split stops changing.
+    LIMIT = 60.0
+    if mean(LIMIT) >= target:
+        theta = LIMIT                   # even all-in on the cheapest bottles is above target
+    elif mean(-LIMIT) <= target:
+        theta = -LIMIT                  # even all-in on the priciest is below target
+    else:
+        lo_t, hi_t = -LIMIT, LIMIT
+        for _ in range(80):
+            mid = (lo_t + hi_t) / 2
+            if mean(mid) > target:
+                lo_t = mid
+            else:
+                hi_t = mid
+        theta = (lo_t + hi_t) / 2
     return [max(1, int(round(budget * s))) for s in shares(theta)]
 
 
@@ -366,11 +434,10 @@ def weight_for_band(band_idx, n_bottles_in_band, tier=None, spirit=None):
 
 
 def tier_probs(tier=None, spirit=None):
-    """The band probabilities in force for one (spirit, tier): the margin guard's
-    approved curve if one is active (see "Approved curve overrides" below), else
-    the base ODDS_CURVE. Without tier/spirit it is always the base curve."""
-    override = APPROVED_TIER_PROBS.get((spirit, tier)) if tier is not None and spirit else None
-    return list(override) if override else [p for (_lo, _hi, p) in ODDS_CURVE]
+    """The band probabilities for one (spirit, tier). Every tier and spirit runs the
+    same fixed odds — ODDS_CURVE. The arguments stay so callers needn't change if
+    per-tier odds ever come back; the house margin is set by HOUSE_MARGIN_TARGET."""
+    return [p for (_lo, _hi, p) in ODDS_CURVE]
 
 
 def target_prob(band_idx, tier=None, spirit=None):
@@ -468,105 +535,48 @@ def expected_multiple():
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Approved curve overrides (margin guard)
-# MAGIC `07_margin_guard.py` watches the house margin hourly and, when a tier's floor
-# MAGIC drifts outside the 5–8% band, proposes shifting a little probability between
-# MAGIC the shallow-loss band and the 1.00–1.25x win band **for that spirit and tier**.
-# MAGIC Once an admin approves it on `/admin/odds`, `08_apply_odds_proposal.py` writes
-# MAGIC it to `app.odds_curve_versions` as `status = 'active'`.
-# MAGIC
-# MAGIC Every notebook that `%run`s this one picks those rows up here, so `02`/`03`/`04`
-# MAGIC weight the floor with the approved curve instead of quietly reverting it on
-# MAGIC their next run. Band **edges** never change, only probabilities, so a bottle's
-# MAGIC cells are the same either way. No table, or no active rows: the base curve.
-# MAGIC
-# MAGIC The guardrails are checked again here, not just in the guard, so a hand-edited
-# MAGIC row can't put a broken curve on the floor.
+# MAGIC ### Self-test — asserts the odds and the margin, prints the tier-1 breakdown
+# MAGIC Fails loudly if an edit to `ODDS_CURVE` moves the win rate off the source
+# MAGIC table's 24%, or if the in-band weighting stops delivering the margin target.
+# MAGIC Widen the tolerances here only deliberately: they are the contract, not a
+# MAGIC formality.
 
 # COMMAND ----------
 
-ODDS_CURVE_TABLE = "prod_celr.app.odds_curve_versions"
-
-# Margin guard limits — shared by 07 (proposing) and here (loading).
-# Launch band (Dec 2026); before launch it was 0.15 / 0.20 / 0.175.
-HOUSE_MARGIN_MIN = 0.05          # below this the house is giving too much back
-HOUSE_MARGIN_MAX = 0.08          # above this players are getting a worse deal than designed
-HOUSE_MARGIN_TARGET = 0.065      # where a proposal aims: the middle of the band
-MIN_WIN_RATE = 0.18              # never propose a tier that wins less often than this
-MAX_WIN_RATE = 0.36
-MAX_DRIFT_PER_BAND = 0.08        # an approved curve stays within 8 points of base, per band
-
-
-def _validate_tier_probs(spirit, tier, probs):
-    base = [p for (_lo, _hi, p) in ODDS_CURVE]
-    where = f"{ODDS_CURVE_TABLE} {spirit} tier {tier}"
-    assert len(probs) == len(base), f"{where}: {len(probs)} bands, curve has {len(base)}"
-    assert all(p > 0 for p in probs), f"{where}: every band needs a positive probability"
-    assert abs(sum(probs) - 1.0) < 1e-6, f"{where}: probabilities sum to {sum(probs)}"
-    wr = sum(probs[WIN_BAND_MIN:])
-    assert MIN_WIN_RATE - 1e-9 <= wr <= MAX_WIN_RATE + 1e-9, f"{where}: win rate {wr:.3f} outside guardrails"
-    drift = max(abs(a - b) for a, b in zip(probs, base))
-    assert drift <= MAX_DRIFT_PER_BAND + 1e-9, f"{where}: a band moved {drift:.3f} from base"
-
-
-def _load_approved_tier_probs():
-    try:
-        rows = spark.sql(
-            f"SELECT spirit, tier, band_probs FROM {ODDS_CURVE_TABLE} WHERE status = 'active'"
-        ).collect()
-    except Exception as e:
-        if "TABLE_OR_VIEW_NOT_FOUND" in str(e):
-            return {}   # margin guard never approved anything yet
-        raise
-    out = {}
-    for r in rows:
-        key = (r["spirit"], int(r["tier"]))
-        assert key not in out, f"{ODDS_CURVE_TABLE}: two active curves for {key}"
-        probs = [float(p) for p in r["band_probs"]]
-        _validate_tier_probs(*key, probs)
-        out[key] = probs
-    return out
-
-
-APPROVED_TIER_PROBS = _load_approved_tier_probs()
-if APPROVED_TIER_PROBS:
-    print("Approved curve overrides in force:")
-    for (_s, _t), _p in sorted(APPROVED_TIER_PROBS.items()):
-        print(f"  {_s:<8} tier {_t}: " + " / ".join(f"{x * 100:.2f}" for x in _p)
-              + f"   win rate {sum(_p[WIN_BAND_MIN:]) * 100:.1f}%")
-else:
-    print("No approved curve overrides — every tier uses the base ODDS_CURVE.")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ### Self-test — asserts the two design targets and prints the tier-1 breakdown
-# MAGIC Fails loudly if an edit to `ODDS_CURVE` breaks the 30% win rate or moves the
-# MAGIC payout ratio off the ~0.935x it was tuned to. Widen the tolerances here only
-# MAGIC deliberately: they are the contract, not a formality.
-
-# COMMAND ----------
-
-TARGET_WIN_RATE = 0.30        # a win about every 3 pulls
-TARGET_PAYOUT_MULTIPLE = 0.935    # house keeps ~6.5% of GMV (launch target 5–8%)
+TARGET_WIN_RATE = 0.242                          # the source table's 22% + 2.2%
+TARGET_PAYOUT_MULTIPLE = 1.0 - HOUSE_MARGIN_TARGET   # what builders compare floor_payout() to
 
 _wr = win_rate()
 _ev = expected_multiple()
 
 print(f"Win rate:       {_wr * 100:.1f}%   (1 win per {1 / _wr:.1f} pulls)")
-print(f"Payout ratio:   {_ev:.4f}x of pull price")
+print(f"Payout ratio:   {_ev:.4f}x of pull price  (house margin {(1 - _ev) * 100:.2f}%)")
+print(f"In-band target: {BAND_TARGET_POSITION[0]:.1%} of the way up every band")
 print(f"Win line:       band {WIN_BAND_MIN} and above ({ODDS_CURVE[WIN_BAND_MIN][0]:.2f}x+)")
 print(f"Share of wins in band {WIN_BAND_MIN}: {ODDS_CURVE[WIN_BAND_MIN][2] / _wr * 100:.1f}%")
 print(f"Big winners (1.6x+): {sum(p for (lo, _hi, p) in ODDS_CURVE if lo >= 1.6) * 100:.2f}%")
 print(f"Grail (8x+):         {sum(p for (lo, _hi, p) in ODDS_CURVE if lo >= 8.0) * 100:.2f}%")
+print("Margin -> in-band position on these odds: " + ", ".join(
+    f"{m:.0%} -> {band_target_position(m):.0%}" for m in (0.03, 0.05, 0.07, 0.10, 0.15, 0.20)))
 
-assert abs(_wr - TARGET_WIN_RATE) < 0.02, (
-    f"win rate is {_wr:.3f}, target {TARGET_WIN_RATE} — a pull should win about every 3 tries"
+assert abs(_wr - TARGET_WIN_RATE) < 0.005, (
+    f"win rate is {_wr:.3f}, target {TARGET_WIN_RATE} — ODDS_CURVE no longer matches the source table"
 )
-assert abs(_ev - TARGET_PAYOUT_MULTIPLE) < 0.01, (
-    f"payout ratio is {_ev:.4f}, target {TARGET_PAYOUT_MULTIPLE} — this curve gives away "
-    f"{(_ev - TARGET_PAYOUT_MULTIPLE) * 100:+.1f}% more retail value per pull than intended"
+assert abs(_ev - TARGET_PAYOUT_MULTIPLE) < 1e-9, (
+    f"payout ratio is {_ev:.4f}, but a {HOUSE_MARGIN_TARGET:.1%} margin needs "
+    f"{TARGET_PAYOUT_MULTIPLE:.4f} — band_target_position() is out of step with expected_multiple()"
 )
+
+# cell_weights leans both ways and always keeps the band's budget.
+_cell = [1.00 + 0.025 * i for i in range(11)]            # bottles spread across band 2 (1.00–1.25x)
+for _f in (0.10, 0.50, 0.90):
+    BAND_TARGET_POSITION[2] = _f
+    _w = cell_weights(2, _cell, prob=0.185)
+    _avg = sum(w * m for w, m in zip(_w, _cell)) / sum(_w)
+    assert abs(sum(_w) - 0.185 * WEIGHT_SCALE) < 20, "cell_weights must keep the band budget"
+    assert abs(_avg - band_target_multiple(2)) < 0.002, (
+        f"cell_weights missed a {_f:.0%} in-band target: averages {_avg:.4f}x, wants {band_target_multiple(2):.4f}x")
+BAND_TARGET_POSITION[2] = band_target_position()
 
 print(f"\nTier 1 (${TIER_PRICE[1]} pull) bands:")
 for _i, (_lo, _hi, _p) in enumerate(ODDS_CURVE):

@@ -2,30 +2,29 @@
 # MAGIC %md
 # MAGIC # 07 · Margin guard (hourly)
 # MAGIC
-# MAGIC Watches the house margin and keeps it inside **5–8%** of pull revenue. Runs every
-# MAGIC hour. It never changes the live odds itself: when the floor needs re-weighting it
-# MAGIC writes a **proposal** that an admin approves or rejects on `/admin/odds`, and
-# MAGIC `08_apply_odds_proposal.py` applies the approved ones.
+# MAGIC Watches the house margin and keeps it within `HOUSE_MARGIN_TOLERANCE` (±1.5 pts)
+# MAGIC of `HOUSE_MARGIN_TARGET` (set on `/admin/odds`; 7% at launch). Runs every hour. It
+# MAGIC never changes the odds, and never changes the live weights itself: when the floor
+# MAGIC needs re-weighting it writes a **proposal** that an admin approves or rejects on
+# MAGIC `/admin/odds`, and `08_apply_odds_proposal.py` applies the approved ones.
 # MAGIC
 # MAGIC ## Two margins, two different responses
 # MAGIC
 # MAGIC **Expected margin** — what the live floor (`app.*_weighted`) pays out on average,
 # MAGIC from its weights and bottle values: `1 − Σ(weight × multiple) / Σ weight`, per tier.
-# MAGIC Exact, no luck involved. This is the number the guard **fixes**. Outside 5–8%:
-# MAGIC 1. Re-weight the current floor with the curve in force (the same `cell_weights()`
-# MAGIC    `04` uses). Shipped bottles leave cells lopsided; often that alone is enough.
-# MAGIC 2. If not, shift probability between the shallow-loss band (0.70–1.00x) and the
-# MAGIC    win band just above it (1.00–1.25x) until the tier lands on 17.5%. At most
-# MAGIC    `max_shift` per proposal, never more than `MAX_DRIFT_PER_BAND` from the base
-# MAGIC    curve, never a win rate outside `MIN_WIN_RATE`–`MAX_WIN_RATE` (all in `00`).
-# MAGIC    When the guardrails stop it short, the proposal says so: the real fix is then
-# MAGIC    stocking cheaper bottles in the cells that run high.
+# MAGIC Exact, no luck involved. This is the number the guard **fixes**, and the only tool
+# MAGIC it has is the one that leaves the odds alone: re-weighting inside each band.
+# MAGIC 1. Re-weight the current floor toward the margin target (the same `cell_weights()`
+# MAGIC    `04` uses). Shipped bottles leave cells lopsided; usually that alone is enough.
+# MAGIC 2. If the stocked bottles can't reach the target even fully re-weighted, the
+# MAGIC    proposal still takes it as close as it goes and says which bands are stocked
+# MAGIC    too high or too low. That is a buying problem — `05` lists what to buy.
 # MAGIC
 # MAGIC **Realized margin** — what actually happened in `app.rips` over the last 24 h / 7 d /
 # MAGIC 30 d. Revenue is `price_paid`; cost is the sellback `payout` for sold rips and the
-# MAGIC bottle's retail value for shipped / vaulted / undecided ones. Below 15% it
-# MAGIC **notifies, and never changes odds**: retuning in reaction to players winning chases
-# MAGIC luck and changes published odds because people won. Each alert carries a z-score
+# MAGIC bottle's retail value for shipped / vaulted / undecided ones. Below `HOUSE_MARGIN_MIN` it
+# MAGIC **notifies, and changes nothing**: re-weighting in reaction to players winning
+# MAGIC chases luck. Each alert carries a z-score
 # MAGIC against what the floor should have paid, so you can see whether it was luck
 # MAGIC (|z| < 2) or something to investigate — wrong retail values, a sync bug, abuse.
 # MAGIC
@@ -40,8 +39,8 @@
 # MAGIC |---|---|
 # MAGIC | `margin_guard_snapshots` | Every reading, every hour — for a dashboard |
 # MAGIC | `margin_guard_alerts` | Open problems and when they were last notified |
-# MAGIC | `odds_proposals` | Proposed changes, their AI summary, and the admin's decision |
-# MAGIC | `odds_curve_versions` | Approved curves; `00` loads the active ones |
+# MAGIC | `odds_proposals` | Proposed re-weights, their AI summary, and the admin's decision |
+# MAGIC | `house_margin_targets` | The margin knob; `00` reads the newest row |
 
 # COMMAND ----------
 
@@ -54,7 +53,6 @@ dbutils.widgets.text("app_schema", "app", "App schema")
 dbutils.widgets.text("windows_hours", "24,168,720", "Realized-margin windows, hours")
 dbutils.widgets.text("min_pulls", "30", "Pulls needed before a window's realized margin can alert")
 dbutils.widgets.text("z_threshold", "2.0", "z-score above which a payout is beyond luck")
-dbutils.widgets.text("max_shift", "0.02", "Most probability one proposal may move per tier")
 dbutils.widgets.text("proposal_ttl_hours", "24", "Hours before an undecided proposal expires")
 dbutils.widgets.text("renotify_hours", "24", "Re-send an unresolved alert after this many hours")
 dbutils.widgets.text("reject_cooldown_hours", "24", "Hours after a rejection before proposing again")
@@ -68,7 +66,6 @@ APP           = dbutils.widgets.get("app_schema")
 WINDOWS       = [int(h) for h in dbutils.widgets.get("windows_hours").split(",") if h.strip()]
 MIN_PULLS     = int(dbutils.widgets.get("min_pulls"))
 Z_THRESHOLD   = float(dbutils.widgets.get("z_threshold"))
-MAX_SHIFT     = float(dbutils.widgets.get("max_shift"))
 TTL_HOURS     = int(dbutils.widgets.get("proposal_ttl_hours"))
 RENOTIFY_H    = int(dbutils.widgets.get("renotify_hours"))
 REJECT_COOLDOWN_H = int(dbutils.widgets.get("reject_cooldown_hours"))
@@ -172,81 +169,59 @@ for r in sorted(realized, key=lambda r: (r["spirit"], r["tier"], r["window"])):
 # COMMAND ----------
 
 TARGET_EV = 1 - HOUSE_MARGIN_TARGET
-LOSS_BAND, WIN_BAND = WIN_BAND_MIN - 1, WIN_BAND_MIN   # 0.70–1.00x and 1.00–1.25x
-BASE_PROBS = [p for (_lo, _hi, p) in ODDS_CURVE]
+MIN_GAIN = 0.0025       # a re-weight must move the margin at least this far to be worth proposing
 
 def in_band(margin):
     return margin is not None and HOUSE_MARGIN_MIN <= margin <= HOUSE_MARGIN_MAX
 
-def shifted(probs, delta):
-    """Move `delta` of probability from the win band into the loss band below it
-    (negative delta moves it back). Positive = the house keeps more."""
-    p = list(probs)
-    p[LOSS_BAND] += delta
-    p[WIN_BAND] -= delta
-    return p
+def stocking_gaps(placements):
+    """Bands whose cells, fully re-weighted, still average off their in-band target:
+    [(band, avg multiple, target multiple)]. High = stocked too pricey, low = too cheap."""
+    tot, mw = {}, {}
+    for b, w, m in placements:
+        tot[b] = tot.get(b, 0) + w
+        mw[b] = mw.get(b, 0) + w * m
+    out = []
+    for b in sorted(tot):
+        avg, tgt = mw[b] / tot[b], band_target_multiple(b)
+        lo, hi, _p = ODDS_CURVE[b]
+        if abs(avg - tgt) > 0.02 * (hi - lo):
+            out.append((b, avg, tgt))
+    return out
 
-def shift_bounds(probs):
-    """The delta range the guardrails in 00 allow from here."""
-    wr = sum(probs[WIN_BAND_MIN:])
-    hi = min(MAX_SHIFT, probs[WIN_BAND] - 0.001,
-             probs[WIN_BAND] - (BASE_PROBS[WIN_BAND] - MAX_DRIFT_PER_BAND),
-             (BASE_PROBS[LOSS_BAND] + MAX_DRIFT_PER_BAND) - probs[LOSS_BAND],
-             wr - MIN_WIN_RATE)
-    lo = max(-MAX_SHIFT, -(probs[LOSS_BAND] - 0.001),
-             probs[WIN_BAND] - (BASE_PROBS[WIN_BAND] + MAX_DRIFT_PER_BAND),
-             (BASE_PROBS[LOSS_BAND] - MAX_DRIFT_PER_BAND) - probs[LOSS_BAND],
-             wr - MAX_WIN_RATE)
-    return min(lo, 0.0), max(hi, 0.0)
+def gap_note(t, gaps):
+    if not gaps:
+        return ""
+    parts = [f"{band_label(t, b)} averages ${avg * TIER_PRICE[t]:,.0f} vs ${tgt * TIER_PRICE[t]:,.0f} "
+             f"({'buy cheaper' if avg > tgt else 'buy pricier'})" for b, avg, tgt in gaps]
+    return " Stock can't reach the target: " + "; ".join(parts) + "."
 
 def plan_tier(spirit, t):
-    """What to propose for one tier whose expected margin is outside the band, or None."""
+    """What to propose for one tier whose expected margin is outside the band, or a
+    'blocked' entry when re-weighting can't move it."""
     pl = floor[spirit].get(t, [])
     e = expected[(spirit, t)]
     probs = tier_probs(t, spirit)
+    rw = reweighted(pl, probs)
+    ev_rw, _v, wr_rw = payout_stats(rw)
+    m_rw = 1 - ev_rw
+    gaps = stocking_gaps(rw)
     base = {"tier": t, "pull_price": TIER_PRICE[t], "floor_rows": len(pl),
-            "margin_now": e["margin"], "win_rate_now": e["win_rate"], "probs_now": probs}
-
-    ev_rw, _v, wr_rw = payout_stats(reweighted(pl, probs))
-    if in_band(1 - ev_rw):
-        return {**base, "kind": "reweight", "shift": 0.0, "capped": False, "probs_after": probs,
-                "margin_after": 1 - ev_rw, "win_rate_after": wr_rw,
-                "note": "Weights have drifted as bottles shipped; re-weighting with the current curve fixes it."}
-
-    ev_at = lambda d: payout_stats(reweighted(pl, shifted(probs, d)))[0]
-    lo, hi = shift_bounds(probs)
-    # Payout falls as delta rises (the win band's bottles are worth more than the
-    # loss band's), so the target sits on one side of 0 and bisection finds it.
-    limit = hi if ev_rw > TARGET_EV else lo
-    if limit == 0.0:
-        delta = 0.0
-    elif (ev_at(limit) > TARGET_EV) == (ev_rw > TARGET_EV):
-        delta = limit                                  # target is beyond the guardrails
-    else:
-        a, b = sorted((0.0, limit))
-        for _ in range(40):
-            mid = (a + b) / 2
-            if ev_at(mid) > TARGET_EV:
-                a = mid
-            else:
-                b = mid
-        delta = (a + b) / 2
-    delta = round(delta, 4)
-    after = [round(p, 6) for p in shifted(probs, delta)]
-    after[LOSS_BAND] += round(1.0 - sum(after), 6)    # keep the sum exactly 1
-    ev_new, _v, wr_new = payout_stats(reweighted(pl, after))
-    capped = not in_band(1 - ev_new)
-    if delta == 0.0:
-        return {**base, "kind": "blocked", "shift": 0.0, "capped": True, "probs_after": probs,
-                "margin_after": 1 - ev_rw, "win_rate_after": wr_rw,
-                "note": "Guardrails allow no further shift. The cells in this tier are stocked too "
-                        "high in their bands — stock cheaper bottles (see 04's HIGH cells)."}
-    return {**base, "kind": "curve_shift", "shift": delta, "capped": capped, "probs_after": after,
-            "margin_after": 1 - ev_new, "win_rate_after": wr_new,
-            "note": ("Moves {:.2f} points of probability {} the 1.00–1.25x win band.{}".format(
-                abs(delta) * 100, "out of" if delta > 0 else "into",
-                " Guardrails stop it short of 17.5%; another step will be proposed after this "
-                "one is applied, and restocking cheaper bottles is the lasting fix." if capped else ""))}
+            "margin_now": e["margin"], "win_rate_now": e["win_rate"], "probs_now": probs,
+            "probs_after": probs, "shift": 0.0, "target_margin": HOUSE_MARGIN_TARGET,
+            "margin_after": m_rw, "win_rate_after": wr_rw}
+    gain = abs(e["margin"] - HOUSE_MARGIN_TARGET) - abs(m_rw - HOUSE_MARGIN_TARGET)
+    if in_band(m_rw):
+        return {**base, "kind": "reweight", "capped": False,
+                "note": "Weights have drifted as bottles shipped (or the margin target changed); "
+                        "re-weighting inside each band brings it back. Odds unchanged."}
+    if gain >= MIN_GAIN:
+        return {**base, "kind": "reweight", "capped": True,
+                "note": "Re-weighting inside each band gets as close as the stocked bottles allow. "
+                        "Odds unchanged." + gap_note(t, gaps)}
+    return {**base, "kind": "blocked", "capped": True,
+            "note": "Re-weighting can't move it any closer." + (gap_note(t, gaps) or
+                    " Restock this tier toward band_target_value() (see 05).")}
 
 open_props = {}
 if spark.catalog.tableExists(PROPOSAL_TBL):
@@ -260,6 +235,16 @@ if spark.catalog.tableExists(PROPOSAL_TBL):
         f"WHERE status IN ('pending', 'approved', 'applying') "
         f"   OR (status = 'rejected' AND decided_at > current_timestamp() - INTERVAL {REJECT_COOLDOWN_H} HOURS)"
     ).collect()}
+
+# A margin change that 08 hasn't applied yet will re-weight every floor itself;
+# proposing a re-weight on top of it would just race it.
+pending_margin = False
+if spark.catalog.tableExists(MARGIN_TBL):
+    pending_margin = bool(spark.sql(f"SELECT 1 FROM {MARGIN_TBL} WHERE applied_at IS NULL "
+                                    f"AND (apply_result IS NULL OR apply_result = 'applying') LIMIT 1").collect())
+if pending_margin:
+    print("A house margin change is waiting for 08 to apply it — no new proposals this run.")
+    open_props = {s: "margin change pending" for s in FLOOR_TABLES}
 
 plans = {}
 for (spirit, t), e in expected.items():
@@ -284,15 +269,19 @@ for spirit, tiers in plans.items():
 
 SYSTEM = (
     "You are the margin analyst for CËLR, a mystery-bottle app where players pay a fixed price "
-    "per pull and receive a bottle whose retail value is drawn from weighted odds. The house "
-    "targets a 5–8% margin on pull revenue. Write a short briefing for the owner, who must "
-    "approve or reject a proposed odds change. Use ONLY the numbers in the data provided; never "
+    "per pull and receive a bottle whose retail value is drawn from weighted odds. The odds of "
+    "landing in each value band are fixed; the house sets its margin by weighting which bottles "
+    f"inside each band are drawn. Target margin {HOUSE_MARGIN_TARGET:.1%} of pull revenue "
+    f"(acceptable {HOUSE_MARGIN_MIN:.1%}–{HOUSE_MARGIN_MAX:.1%}). Write a short briefing for the "
+    "owner, who must approve or reject a proposed re-weight (it never changes the band odds). "
+    "Use ONLY the numbers in the data provided; never "
     "invent or extrapolate figures. Plain language, no hype. Markdown with three short sections: "
     "**What's happening**, **What this change does**, **What it can't fix**. Under 200 words."
 )
 
 def plain_summary(spirit, tiers, recent):
-    lines = [f"**What's happening** — {spirit} floor margin is outside 5–8% in "
+    lines = [f"**What's happening** — {spirit} floor margin is outside "
+             f"{HOUSE_MARGIN_MIN:.1%}–{HOUSE_MARGIN_MAX:.1%} (target {HOUSE_MARGIN_TARGET:.1%}) in "
              f"{len(tiers)} tier(s)."]
     for p in tiers:
         lines.append(f"- Tier {p['tier']} (${p['pull_price']}): {pct(p['margin_now'])} → "
@@ -332,11 +321,12 @@ PROPOSAL_SCHEMA = ("proposal_id string, spirit string, created_at timestamp, exp
 notify = []        # lines for the alert email
 new_proposals = []
 for spirit, tiers in plans.items():
-    actionable = [p for p in tiers if p["kind"] in ("reweight", "curve_shift")]
+    actionable = [p for p in tiers if p["kind"] == "reweight"]
     for p in tiers:
-        if p["kind"] == "blocked":
-            notify.append(f"[{spirit} tier {p['tier']}] expected margin {pct(p['margin_now'])} and the "
-                          f"guard can't move it further — restock needed. {p['note']}")
+        if p["kind"] == "blocked" or p["capped"]:
+            notify.append(f"[{spirit} tier {p['tier']}] expected margin {pct(p['margin_now'])}, target "
+                          f"{pct(HOUSE_MARGIN_TARGET)}; re-weighting reaches {pct(p['margin_after'])} at best "
+                          f"— restock needed. {p['note']}")
     if not actionable:
         continue
     if spirit in open_props:
@@ -353,7 +343,7 @@ for spirit, tiers in plans.items():
     new_proposals.append((pid, spirit, NOW, NOW + dt.timedelta(hours=TTL_HOURS), "pending", reason,
                           json.dumps(actionable, default=float), summary, model,
                           None, None, None, None, None))
-    notify.append(f"[{spirit}] NEW ODDS PROPOSAL awaiting approval — {reason}. "
+    notify.append(f"[{spirit}] NEW RE-WEIGHT PROPOSAL awaiting approval — {reason}. "
                   f"Review: {APP_URL}/admin/odds")
     print(f"\n--- {spirit} proposal {pid} ---\n{summary}\n")
 

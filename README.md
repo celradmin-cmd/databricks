@@ -54,33 +54,41 @@ the same band, so every band keeps its odds and the margin is unchanged.
 orderable and replaces them like a shipped bottle (logged as `stale:<id>`), and refreshes
 every unit's price, name and image from gold before re-weighting.
 
-## The odds curve
+## The odds curve and the house margin
 
-Tuned to two targets, both asserted in `00_celr_odds_config.py`:
+Odds and margin are set separately (Dec 2026), both in `00_celr_odds_config.py`:
 
-Launch curve (Dec 2026): the house keeps less for now to win players over.
-Before launch it was ~0.84x / 16% edge / 25% win rate (see History in `00`).
+- **Odds are fixed**: `ODDS_CURVE` is the market-standard outcomes table — 37.8 /
+  38 / 18.5 / 3.5 / 1.6 / 0.5 / 0.1 over 0.5x–16x of par, i.e. 37% / 38% / 22% /
+  2.2% in the source's four buckets. **24.2% win rate.** Nothing automatic changes
+  it; the self-test fails if an edit moves the win rate.
+- **The margin is one number**: `HOUSE_MARGIN_TARGET` (7% at launch, allowed
+  3–20%). It is the newest row in `app.house_margin_targets`; set it on
+  `/admin/odds` and `08` re-weights both floors and syncs the app within minutes.
 
-- **~0.935x payout** — the house keeps ~6.5% of GMV from the curve (target
-  5–8%). Instant sellback pays 100% of retail, so this is the edge on an
-  instant seller.
-- **30% win rate** — a bottle worth at least the pull price about every 3 pulls,
-  with 80% of those wins in band 2 (1.00–1.25x par), the band immediately above
-  the loss line. Big wins (1.6x+) are 2% of pulls, grails (8x+) 0.1%.
+How the margin moves without moving the odds: each band's total weight is its
+probability, always. Inside a band, `cell_weights()` tilts weight toward cheaper or
+pricier bottles until the cell averages `band_target_position()` of the way up its
+band. That position is solved from the margin target — payout is linear in it:
 
-Inside each band, weight is split by value (`cell_weights()`): cheaper bottles
-are drawn more often, so a cell averages `BAND_TARGET_POSITION` of the way up its
-band (20% for win bands, i.e. a win is usually a bottle just over what was paid)
-instead of whatever its stocked bottles happen to average. Equal splits are why
-the Oct 2026 floor simulated at ~1.0x against a 0.89x design. `02`/`03`/`04`
-print each tier's real floor payout next to the design target after every
-build/reweight — that number, not the band shares, is the one to watch.
+| Margin | Draws land this far up every band | Payout |
+|---|---|---|
+| 3% | 78% | 0.97x |
+| 7% (launch) | 65% | 0.93x |
+| 10% | 55% | 0.90x |
+| 15% | 39% | 0.85x |
+| 20% | 22% | 0.80x |
 
-Band 2 is split at 1.25x specifically to make that pair possible; a single wide
-1.00–1.60x win band costs ~8% more payout at the same win rate.
+Instant sellback pays 100% of retail, so the margin is the edge on an instant seller.
 
-Edit `ODDS_CURVE` and the self-test tells you immediately if you have moved either
-target. Nothing else in the repo hardcodes a probability.
+The position is a design target: a cell reaches it only if it holds bottles on both
+sides of it. `02`/`03`/`04` print each tier's real floor payout next to the design
+target after every build/reweight, and `04` marks cells that can't reach their
+target `HIGH` (stocked too pricey) or `LOW` (too cheap). That payout, not the band
+shares, is the number to watch; `05` tells you what to buy (`band_target_value`).
+
+History: until Dec 2026 the margin was changed by moving probability between bands
+(the launch curve 7.5/62.5/24/4/1.5/0.4/0.1, 30% win rate) — see History in `00`.
 
 ## Two invariants that are easy to break
 
@@ -104,24 +112,24 @@ every enrichment run and the whole spent pool would look fresh.
 
 ## Margin guard
 
-Keeps the house margin inside **5–8%** of pull revenue (launch band; 15–20% before), with a human approving
-every odds change.
+Keeps each tier's expected margin within ±1.5 points (`HOUSE_MARGIN_TOLERANCE`) of
+`HOUSE_MARGIN_TARGET`, with a human approving every re-weight. **It never changes
+the odds.**
 
 - **Expected margin**: what the live floor pays on average, from its weights.
-  Outside the band, `07` proposes a fix: re-weight the floor, then if needed shift
-  up to 2 points of probability between the 0.70–1.00x and 1.00–1.25x bands. The
-  guardrails (`HOUSE_MARGIN_*`, `MIN/MAX_WIN_RATE`, `MAX_DRIFT_PER_BAND`) are in `00`.
-  When they stop it short, the proposal says "capped". The lasting fix is then
-  cheaper bottles in the cells `04` marks `HIGH`.
-- **Realized margin**: from `app.rips` over 24h/7d/30d. Below 15% it **only
-  notifies**, with a z-score saying whether luck explains it. It never changes
-  odds because players won.
+  Off target, `07` proposes re-weighting the floor (shipped bottles leave cells
+  lopsided). If the stocked bottles can't reach the target even re-weighted, the
+  proposal takes it as close as it goes, says "capped", and the alert names the
+  bands to restock and in which direction.
+- **Realized margin**: from `app.rips` over 24h/7d/30d. Below the band it **only
+  notifies**, with a z-score saying whether luck explains it.
 - **Approval**: `/admin/odds` in the app shows the proposal, an AI-written
   explanation (the model explains; every number is computed by the guard), and
-  Approve/Reject. Approve starts `08`, which writes the curve to
-  `app.odds_curve_versions`, re-weights via `04`, and POSTs the weighted sync hook.
-- **Approved curves stick**: `00` loads active rows from `app.odds_curve_versions`,
-  so `02`/`03`/`04` weight with the approved curve rather than reverting it.
+  Approve/Reject. Approve starts `08`, which re-weights via `04` and POSTs the
+  weighted sync hook.
+- **Changing the margin**: the same page has a house margin control. Saving writes
+  a row to `app.house_margin_targets` and starts `08`, which re-weights both
+  spirits for the new target. `07` holds off proposing while that is pending.
 
 ### Jobs to create
 | Job | Notebook | Schedule | Parameters |
@@ -131,8 +139,8 @@ every odds change.
 
 Put the recipients on each job's **on failure** notification. Both jobs fail on
 purpose when there's something to tell you, like `05_inventory_reorder_alert.py`. Set the apply job's id as
-`DATABRICKS_ODDS_APPLY_JOB_ID` in the app's environment, so Approve starts it
-immediately instead of waiting for the next 15-minute run.
+`DATABRICKS_ODDS_APPLY_JOB_ID` in the app's environment, so Approve and a margin
+change start it immediately instead of waiting for the next 15-minute run.
 
 ## Scheduling
 

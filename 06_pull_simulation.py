@@ -144,6 +144,13 @@ def live_floor_pool(spirit, tier):
     return pool
 
 
+def _half_width(b):
+    """Half the widest range inside band b that is centred on its target multiple."""
+    lo, hi, _p = ODDS_CURVE[b]
+    tgt = band_target_multiple(b)
+    return min(tgt - lo, hi - tgt)
+
+
 def theoretical_pool(tier):
     """One synthetic 'bottle' per band, weighted exactly as ODDS_CURVE specifies.
     Retail value is resampled uniformly within the band's dollar range on every
@@ -157,10 +164,10 @@ def theoretical_pool(tier):
             "band_idx": b,
             "weight": prob,            # probabilities sum to 1.0 — a valid weight set as-is
             "is_placeholder": False,
-            # Uniform over [lo, lo + 2*pos*(hi-lo)] so the band averages at
+            # Uniform over the widest sub-range of the band centred on
             # band_target_multiple(), where cell_weights() puts a stocked cell.
-            "_lo_dollars": lo * price,
-            "_hi_dollars": (lo + 2 * BAND_TARGET_POSITION[b] * (hi - lo)) * price,
+            "_lo_dollars": (band_target_multiple(b) - _half_width(b)) * price,
+            "_hi_dollars": (band_target_multiple(b) + _half_width(b)) * price,
         })
     return pool
 

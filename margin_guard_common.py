@@ -19,12 +19,12 @@ SYNC_HOOKS = {"bourbon": "sync-bourbons-weighted-from-databricks",
 SNAPSHOT_TBL = f"{CATALOG}.{APP}.margin_guard_snapshots"
 ALERT_TBL    = f"{CATALOG}.{APP}.margin_guard_alerts"
 PROPOSAL_TBL = f"{CATALOG}.{APP}.odds_proposals"
-CURVE_TBL    = ODDS_CURVE_TABLE   # from 00 — the table it loads approved curves from
+MARGIN_TBL   = HOUSE_MARGIN_TABLE   # from 00 — where it reads HOUSE_MARGIN_TARGET
 RIPS_TBL     = f"{CATALOG}.{APP}.rips"
 
-assert CURVE_TBL.startswith(f"{CATALOG}.{APP}."), (
-    f"00_celr_odds_config reads approved curves from {CURVE_TBL}, but this run writes to "
-    f"catalog {CATALOG}.{APP} — an approved curve would never reach the floor builders")
+assert MARGIN_TBL.startswith(f"{CATALOG}.{APP}."), (
+    f"00_celr_odds_config reads the house margin from {MARGIN_TBL}, but this run writes to "
+    f"catalog {CATALOG}.{APP} — a margin change would never reach the floor builders")
 
 
 def ensure_tables():
@@ -43,10 +43,10 @@ def ensure_tables():
         decided_by STRING, decided_at TIMESTAMP, decision_note STRING,
         applied_at TIMESTAMP, apply_result STRING
     ) COMMENT 'Odds changes awaiting human approval on /admin/odds. status: pending, approved, applying, applied, rejected, expired, failed'""")
-    spark.sql(f"""CREATE TABLE IF NOT EXISTS {CURVE_TBL} (
-        spirit STRING, tier INT, band_probs ARRAY<DOUBLE>, status STRING,
-        proposal_id STRING, activated_at TIMESTAMP, superseded_at TIMESTAMP
-    ) COMMENT 'Approved per-tier band probabilities. 00_celr_odds_config loads status = active'""")
+    spark.sql(f"""CREATE TABLE IF NOT EXISTS {MARGIN_TBL} (
+        target_margin DOUBLE, set_by STRING, set_at TIMESTAMP, note STRING,
+        applied_at TIMESTAMP, apply_result STRING
+    ) COMMENT 'House margin targets, newest wins. Set on /admin/odds; 00_celr_odds_config reads the newest, 08 re-weights the floors for it. Odds never change with it'""")
 
 
 def load_floor(spirit):

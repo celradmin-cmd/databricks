@@ -1,29 +1,35 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 08 · Apply approved odds proposals
+# MAGIC # 08 · Apply margin changes and approved re-weights
 # MAGIC
-# MAGIC Picks up every proposal an admin approved on `/admin/odds` and puts it on the live
-# MAGIC floor. The app starts this job the moment someone clicks Approve (when
+# MAGIC Puts two kinds of change on the live floor. The app starts this job the moment
+# MAGIC someone sets a new house margin or approves a proposal on `/admin/odds` (when
 # MAGIC `DATABRICKS_ODDS_APPLY_JOB_ID` is set in the app's environment); schedule it every
-# MAGIC 15 minutes as well, so an approval still lands if that trigger fails. A run with
-# MAGIC nothing approved exits in seconds.
+# MAGIC 15 minutes as well, so a change still lands if that trigger fails. A run with
+# MAGIC nothing to do exits in seconds. **Neither kind changes the odds** — band
+# MAGIC probabilities are fixed in `00`; both only change which bottles inside each band
+# MAGIC get drawn.
 # MAGIC
-# MAGIC ## What applying means
+# MAGIC ## A new house margin target (`app.house_margin_targets`)
+# MAGIC The newest row with no `applied_at` is the change to make. `00` already reads the
+# MAGIC newest row, so applying it is: re-weight every spirit's floor with
+# MAGIC `04_replenish_floor.py` (which `%run`s `00`), sync the app, stamp `applied_at`.
+# MAGIC Older unapplied rows are stamped `superseded`.
+# MAGIC
+# MAGIC ## An approved re-weight proposal (`app.odds_proposals`, from `07`)
 # MAGIC 1. **Claim** the proposal (`approved → applying`), so two runs can't apply it twice.
-# MAGIC 2. **Activate the curve** for each `curve_shift` tier in `app.odds_curve_versions`,
-# MAGIC    superseding that tier's previous row. `reweight` tiers keep their curve.
-# MAGIC 3. **Re-weight the floor** by running `04_replenish_floor.py` for that spirit. It
-# MAGIC    `%run`s `00`, which now loads the approved curve, so the weights it writes are
-# MAGIC    the approved ones. The proposal approved the *curve*, not a list of weights:
-# MAGIC    bottles ship between proposal and approval, and the weights are worked out
-# MAGIC    against the floor as it is now.
-# MAGIC 4. **Sync to the app** — POST the `sync-*-weighted-from-databricks` hook, so
+# MAGIC 2. **Re-weight the floor** by running `04_replenish_floor.py` for that spirit,
+# MAGIC    against the floor as it is now (bottles ship between proposal and approval).
+# MAGIC 3. **Sync to the app** — POST the `sync-*-weighted-from-databricks` hook, so
 # MAGIC    Supabase (where draws happen) gets the new weights immediately.
-# MAGIC 5. Record before/after margins in `apply_result` and mark it `applied`.
+# MAGIC 4. Record before/after margins in `apply_result` and mark it `applied`.
 # MAGIC
-# MAGIC If step 2 or 3 fails, the curve rows are rolled back and the proposal is marked
-# MAGIC `failed`. A failed sync (step 4) leaves it `applied` — the floor in Databricks is
-# MAGIC right, the app just hasn't pulled it yet — and fails the run so you hear about it.
+# MAGIC Proposals from before odds were fixed (`curve_shift`) are marked `failed`:
+# MAGIC they would change the odds.
+# MAGIC
+# MAGIC If the re-weight fails the proposal is marked `failed`. A failed sync leaves it
+# MAGIC `applied` — the floor in Databricks is right, the app just hasn't pulled it yet —
+# MAGIC and fails the run so you hear about it.
 
 # COMMAND ----------
 
@@ -66,7 +72,86 @@ def floor_margins(spirit, tiers):
         out[t] = {"margin": None if ev is None else 1 - ev, "win_rate": wr}
     return out
 
+def reweight_and_sync(spirit):
+    """Re-weight one spirit's floor with 04 (which loads the current margin target)
+    and POST the app's sync hook. Raises if 04 fails; returns the sync result."""
+    dbutils.notebook.run("./04_replenish_floor", 3600,
+                         {"catalog": CATALOG, "app_schema": APP, "spirit": spirit, "dry_run": "false"})
+    try:
+        r = requests.post(f"{APP_URL}/api/public/hooks/{SYNC_HOOKS[spirit]}", timeout=300)
+        sync = r.json() if r.headers.get("Content-Type", "").startswith("application/json") else {"ok": r.ok}
+        sync["http_status"] = r.status_code
+    except Exception as e:
+        sync = {"ok": False, "error": str(e)}
+    return sync
+
+def sync_problem(spirit, what, sync):
+    return (f"[{spirit}] {what} applied in Databricks, but the app sync failed: "
+            f"{sync.get('error') or sync}. POST {APP_URL}/api/public/hooks/{SYNC_HOOKS[spirit]} to finish.")
+
 ensure_tables()
+problems = []
+
+# COMMAND ----------
+
+# MAGIC %md ## 1. House margin target
+
+# COMMAND ----------
+
+pending = spark.sql(f"""SELECT target_margin, set_by, CAST(set_at AS STRING) AS set_at FROM {MARGIN_TBL}
+                        WHERE applied_at IS NULL AND apply_result IS NULL ORDER BY set_at DESC""").collect()
+if not pending:
+    print(f"No house margin change to apply (in force: {HOUSE_MARGIN_TARGET:.2%}, {HOUSE_MARGIN_SOURCE}).")
+else:
+    newest = pending[0]
+    target = float(newest["target_margin"])
+    print(f"House margin change: {target:.2%} set by {newest['set_by']} at {newest['set_at']}"
+          + (f" ({len(pending) - 1} older unapplied change(s) superseded)" if len(pending) > 1 else ""))
+    if abs(target - HOUSE_MARGIN_TARGET) > 1e-12:
+        # 00 ran before a newer row landed, or the newest row isn't the pending one.
+        problems.append(f"house margin {target:.2%} is pending but 00 loaded {HOUSE_MARGIN_TARGET:.2%} — "
+                        f"re-run this job")
+    elif not DRY_RUN:
+        claimed = spark.sql(f"""UPDATE {MARGIN_TBL} SET apply_result = 'applying'
+                                WHERE set_at = TIMESTAMP '{newest['set_at']}' AND applied_at IS NULL
+                                  AND apply_result IS NULL""").collect()[0][0]
+        if not claimed:
+            print("  already claimed by another run — skipping")
+        else:
+            spark.sql(f"""UPDATE {MARGIN_TBL} SET apply_result = 'superseded', applied_at = current_timestamp()
+                          WHERE applied_at IS NULL AND apply_result IS NULL
+                            AND set_at < TIMESTAMP '{newest['set_at']}'""")
+            result, failed = {}, False
+            for spirit in FLOOR_TABLES:
+                tiers = sorted(SELLABLE_TIERS)
+                before = floor_margins(spirit, tiers)
+                try:
+                    sync = reweight_and_sync(spirit)
+                except Exception as e:
+                    failed = True
+                    result[spirit] = {"error": str(e)[:1000]}
+                    problems.append(f"[{spirit}] re-weight for the {target:.2%} margin target FAILED: {e}")
+                    continue
+                after = floor_margins(spirit, tiers)
+                result[spirit] = {"before": before, "after": after, "app_sync": sync}
+                if not sync.get("ok"):
+                    problems.append(sync_problem(spirit, f"{target:.2%} margin target", sync))
+                for t in tiers:
+                    print(f"  {spirit:<8} tier {t}: expected margin {pct(before[t]['margin'])} -> "
+                          f"{pct(after[t]['margin'])}")
+            # A failure leaves applied_at NULL with the error recorded, so the next run
+            # doesn't loop on it; setting the margin again on /admin/odds retries.
+            spark.sql(f"""UPDATE {MARGIN_TBL}
+                          SET apply_result = {sql_str(('failed: ' if failed else '') + json.dumps(result, default=str))},
+                              applied_at = {'NULL' if failed else 'current_timestamp()'}
+                          WHERE set_at = TIMESTAMP '{newest['set_at']}'""")
+
+# COMMAND ----------
+
+# MAGIC %md ## 2. Approved re-weight proposals
+
+# COMMAND ----------
+
 if not DRY_RUN:
     spark.sql(f"""UPDATE {PROPOSAL_TBL} SET status = 'expired', apply_result = 'approval older than {MAX_AGE_H}h'
                   WHERE status = 'approved' AND decided_at < current_timestamp() - INTERVAL {MAX_AGE_H} HOURS""")
@@ -75,14 +160,12 @@ print(f"{len(approved)} approved proposal(s) to apply.")
 
 # COMMAND ----------
 
-problems = []
 for prop in approved:
     pid, spirit = prop["proposal_id"], prop["spirit"]
     tiers = json.loads(prop["tiers_json"])
-    shifts = [p for p in tiers if p["kind"] == "curve_shift"]
     print(f"\n=== {spirit} proposal {pid} (approved by {prop['decided_by']}) ===")
     for p in tiers:
-        print(f"  tier {p['tier']}: {p['kind']}" + (f", shift {p['shift']:+.4f}" if p["kind"] == "curve_shift" else ""))
+        print(f"  tier {p['tier']}: {p['kind']}")
     if DRY_RUN:
         continue
 
@@ -92,55 +175,28 @@ for prop in approved:
         print("  already claimed by another run — skipping")
         continue
 
+    if any(p["kind"] != "reweight" for p in tiers):
+        msg = "odds are fixed now; this proposal would change them — not applied"
+        spark.sql(f"UPDATE {PROPOSAL_TBL} SET status = 'failed', apply_result = {sql_str(msg)} "
+                  f"WHERE proposal_id = {sql_str(pid)}")
+        problems.append(f"[{spirit}] proposal {pid}: {msg}")
+        print(f"  {msg}")
+        continue
+
     tier_list = sorted({int(p["tier"]) for p in tiers})
     before = floor_margins(spirit, tier_list)
-    stamp = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
     try:
-        # The curve the proposal was computed from must still be the one in force;
-        # otherwise its shift would land on a different base than the one approved.
-        for p in shifts:
-            now_probs = tier_probs(int(p["tier"]), spirit)
-            if max(abs(a - b) for a, b in zip(now_probs, p["probs_now"])) > 1e-9:
-                raise RuntimeError(f"tier {p['tier']}'s curve changed since this proposal was made")
-            _validate_tier_probs(spirit, int(p["tier"]), [float(x) for x in p["probs_after"]])
-
-        if shifts:
-            tier_sql = ", ".join(str(int(p["tier"])) for p in shifts)
-            spark.sql(f"""UPDATE {CURVE_TBL} SET status = 'superseded', superseded_at = TIMESTAMP '{stamp}'
-                          WHERE spirit = {sql_str(spirit)} AND tier IN ({tier_sql}) AND status = 'active'""")
-            values = ", ".join(
-                f"({sql_str(spirit)}, {int(p['tier'])}, ARRAY({', '.join(repr(float(x)) for x in p['probs_after'])}), "
-                f"'active', {sql_str(pid)}, TIMESTAMP '{stamp}', NULL)" for p in shifts)
-            spark.sql(f"INSERT INTO {CURVE_TBL} VALUES {values}")
-            APPROVED_TIER_PROBS.clear()
-            APPROVED_TIER_PROBS.update(_load_approved_tier_probs())   # validates what we just wrote
-
-        dbutils.notebook.run("./04_replenish_floor", 3600,
-                             {"catalog": CATALOG, "app_schema": APP, "spirit": spirit, "dry_run": "false"})
+        sync = reweight_and_sync(spirit)
     except Exception as e:
-        if shifts:
-            spark.sql(f"DELETE FROM {CURVE_TBL} WHERE proposal_id = {sql_str(pid)}")
-            spark.sql(f"""UPDATE {CURVE_TBL} SET status = 'active', superseded_at = NULL
-                          WHERE spirit = {sql_str(spirit)} AND superseded_at = TIMESTAMP '{stamp}'""")
         spark.sql(f"UPDATE {PROPOSAL_TBL} SET status = 'failed', apply_result = {sql_str(str(e)[:2000])} "
                   f"WHERE proposal_id = {sql_str(pid)}")
-        problems.append(f"[{spirit}] proposal {pid} FAILED and was rolled back: {e}")
-        print(f"  FAILED, curve rolled back: {e}")
+        problems.append(f"[{spirit}] proposal {pid} FAILED: {e}")
+        print(f"  FAILED: {e}")
         continue
 
     after = floor_margins(spirit, tier_list)
-    sync = {"ok": False}
-    try:
-        r = requests.post(f"{APP_URL}/api/public/hooks/{SYNC_HOOKS[spirit]}", timeout=300)
-        sync = r.json() if r.headers.get("Content-Type", "").startswith("application/json") else {"ok": r.ok}
-        sync["http_status"] = r.status_code
-    except Exception as e:
-        sync = {"ok": False, "error": str(e)}
     if not sync.get("ok"):
-        problems.append(f"[{spirit}] proposal {pid} applied in Databricks, but the app sync failed: "
-                        f"{sync.get('error') or sync}. POST {APP_URL}/api/public/hooks/{SYNC_HOOKS[spirit]} "
-                        f"to finish.")
-
+        problems.append(sync_problem(spirit, f"proposal {pid}", sync))
     result = {"before": before, "after": after, "app_sync": sync}
     spark.sql(f"UPDATE {PROPOSAL_TBL} SET status = 'applied', applied_at = current_timestamp(), "
               f"apply_result = {sql_str(json.dumps(result, default=str))} WHERE proposal_id = {sql_str(pid)}")
@@ -152,4 +208,4 @@ for prop in approved:
 if DRY_RUN:
     print("\nDRY RUN — nothing applied.")
 if problems:
-    raise Exception("CELR ODDS APPLY:\n" + "\n".join(problems))
+    raise Exception("CELR MARGIN APPLY:\n" + "\n".join(problems))

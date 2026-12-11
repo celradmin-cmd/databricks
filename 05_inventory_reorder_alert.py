@@ -41,9 +41,10 @@
 # MAGIC negotiate with. Set `gross_margin` to whatever the business actually runs at.
 # MAGIC
 # MAGIC Note what this does *not* cover: the pull itself carries a house edge by
-# MAGIC design (`expected_multiple()` in `00_celr_odds_config` is ~0.935x at launch — the floor
-# MAGIC gives back about 93.5 cents of retail for every dollar pulled, provided cells are
-# MAGIC stocked around `band_target_value`, which is what this alert asks you to buy). Buying below
+# MAGIC design (`expected_multiple()` in `00_celr_odds_config` is 1 − `HOUSE_MARGIN_TARGET`,
+# MAGIC 0.93x at the 7% launch target — the floor gives back about 93 cents of retail for every
+# MAGIC dollar pulled, provided cells are stocked around `band_target_value`, which is what
+# MAGIC this alert asks you to buy). Buying below
 # MAGIC retail and the sellback discount add margin on top of that.
 # MAGIC Buy above these ceilings for long and the business does not make money, no
 # MAGIC matter what the odds curve says.

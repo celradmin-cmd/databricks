@@ -337,7 +337,7 @@ ok_all = True
 for t in TIERS:
     total_rows_in_tier = sum(n for (tt, _b), (_w, n) in band_totals.items() if tt == t)
     payout = floor_payout(payout_by_tier.get(t, []))
-    payout_ok = payout is not None and payout <= TARGET_PAYOUT_MULTIPLE + 0.02
+    payout_ok = payout is not None and abs(payout - TARGET_PAYOUT_MULTIPLE) <= HOUSE_MARGIN_TOLERANCE
     if not payout_ok:
         ok_all = False
     print(f"\nTier {t} (${TIER_PRICE[t]}), {total_rows_in_tier} rows across {len(BANDS)} bands, "
@@ -347,15 +347,16 @@ for t in TIERS:
     for b in BANDS:
         w, n = band_totals.get((t, b), (0, 0))
         pct = (w / tier_totals[t] * 100) if tier_totals[t] else 0
-        target = target_prob(b, t, "bourbon") * 100   # approved margin-guard curve, if any
+        target = target_prob(b, t, "bourbon") * 100 
         flag = "OK" if abs(pct - target) < 0.05 else "!!"
         if flag == "!!":
             ok_all = False
         print(f"  band{b + 1}: target {target:5.1f}%  actual {pct:5.1f}%  "
               f"(weight {w:>4} across {n:>3} row{'s' if n != 1 else ' '}) {flag}")
 print("\nComposition and payout match targets." if ok_all else
-      "\n!! Composition or payout mismatch — check rounding or missing cells; a payout over "
-      "design means cells are stocked above their band targets (buy toward band_target_value).")
+      "\n!! Composition or payout mismatch — check rounding or missing cells; a payout off "
+      "design means cells can't reach their in-band targets: stocked too high (payout over) or "
+      "too low (payout under). Buy toward band_target_value.")
 
 # COMMAND ----------
 
