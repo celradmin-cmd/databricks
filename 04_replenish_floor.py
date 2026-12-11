@@ -323,6 +323,11 @@ def find_departures(spirit):
 
 # COMMAND ----------
 
+# Never pull more than this share of a floor as "no longer orderable" in one run.
+MAX_STALE_SHARE = 0.25
+CATALOG_WARNINGS = []
+
+
 def sync_floor_with_catalog(spirit):
     cfg = SPIRITS[spirit]
     g = spark.table(cfg["gold"])
@@ -340,6 +345,18 @@ def sync_floor_with_catalog(spirit):
         .where(~F.coalesce(F.col("is_orderable"), F.lit(False)) & (F.coalesce(F.col("rarity"), F.lit("")) != "placeholder"))
         .select("id", F.col("retail_value").cast("double").alias("rv")).collect())
     stale_ids = [r["id"] for r in stale]
+    floor_n = joined.count()
+    # A catalog that has dropped most of the floor at once is a missing or broken
+    # gold table, not Passion Spirits delisting everything overnight. Agave has no
+    # Passion Spirits catalog at all (Dec 2026): without this, every agave unit read
+    # as "not in gold" and the whole floor was pulled with nothing to replace it.
+    if floor_n and len(stale_ids) > MAX_STALE_SHARE * floor_n:
+        msg = (f"{len(stale_ids)} of {floor_n} {spirit} floor units are not orderable in "
+               f"{cfg['gold']} — more than {MAX_STALE_SHARE:.0%}, so the catalog looks missing "
+               f"or broken. Floor left as is (not refreshed, nothing pulled); re-weighting still runs.")
+        print(f"  [WARN] {msg}")
+        CATALOG_WARNINGS.append(msg)
+        return []
     print(f"  {len(stale_ids)} floor units are no longer orderable (or not in gold) — pulling them.")
     already = {r["rip_id"] for r in spark.table(LOG_TBL).where(F.col("spirit") == spirit)
                                        .select("rip_id").collect()}
@@ -730,3 +747,6 @@ else:
 
 print("\nNext: call the app's sync-bourbons-weighted-from-databricks / "
       "sync-agave-weighted-from-databricks hook to pull this floor into Supabase.")
+
+for _w in CATALOG_WARNINGS:
+    print(f"\n[WARN] {_w}")
