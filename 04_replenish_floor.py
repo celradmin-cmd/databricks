@@ -31,6 +31,7 @@
 # MAGIC | Pass | What it does |
 # MAGIC |---|---|
 # MAGIC | A · Swap | For each departed bottle, place a never-used reserve bottle of equivalent value |
+# MAGIC | A2 · Return | A stored bottle the player later sold back goes back on the floor |
 # MAGIC | B · Reweight | Re-file every bottle's (tier, band) slots from its current `retail_value`, then recompute `weight` for **every** cell |
 # MAGIC | C · Report | List cells still below target, for `05_inventory_reorder_alert.py` |
 # MAGIC
@@ -40,6 +41,8 @@
 # MAGIC same tiers** — swap one for the other and the floor's composition is bit-for-bit
 # MAGIC unchanged. So the match is ranked:
 # MAGIC
+# MAGIC 0. **same** — another unit of the departed bottle's own Passion Spirits SKU,
+# MAGIC    when one is in stock and never placed. The same bottle goes back up.
 # MAGIC 1. **exact** — the reserve bottle's full `(tier, band)` set is identical to the
 # MAGIC    departed bottle's. Zero odds distortion. Almost always available, because
 # MAGIC    the set only changes when a value crosses a band edge.
@@ -59,8 +62,9 @@
 # MAGIC floor. Pass B is idempotent by construction.
 # MAGIC
 # MAGIC ## Where it runs
-# MAGIC As a scheduled Databricks job, after `sync-rips-to-databricks` has landed the
-# MAGIC day's rips. It deliberately does **not** run inline on the checkout path:
+# MAGIC As `celr-replenish-floor`, which a table-update trigger starts within about a minute
+# MAGIC of `app.rips` changing (the app pushes each ship / store decision there as it
+# MAGIC happens), and again in `celr-inventory-daily` after the full rip catch-up. It deliberately does **not** run inline on the checkout path:
 # MAGIC `decideRip` already does a wallet credit, two table writes and two emails, and
 # MAGIC a warehouse round-trip there would put floor replenishment in the blast radius
 # MAGIC of a user-facing request. The floor can be a few minutes stale; a failed
@@ -211,8 +215,12 @@ def census(floor_df):
 
 # COMMAND ----------
 
-def pick_replacement(target_value, pool):
+def pick_replacement(target_value, pool, want_sku=None):
     """Best never-used reserve bottle for a departed bottle of `target_value`.
+
+    Another unit of the departed bottle's own Passion Spirits SKU wins outright
+    (`same`): the player sees the same bottle back on the floor. Otherwise the
+    ranking below picks the closest bottle by value.
 
     `pool` is a list of dicts, mutated: the chosen bottle is removed so it cannot
     be handed out twice within this run. Returns (bottle, match_quality) or
@@ -225,17 +233,19 @@ def pick_replacement(target_value, pool):
 
     def rank(candidate):
         cells = candidate["_cells"]
-        if cells == want_cells:
-            quality = 0                                   # exact
+        if want_sku and candidate.get("sku") == want_sku:
+            quality = 0                                   # same bottle (SKU)
+        elif cells == want_cells:
+            quality = 1                                   # exact
         elif want_home is not None and want_home in cells:
-            quality = 1                                   # primary preserved
+            quality = 2                                   # primary preserved
         else:
-            quality = 2                                   # nearest only
+            quality = 3                                   # nearest only
         # Within a quality tier, closest retail value wins.
         return (quality, abs(candidate["retail_value"] - target_value))
 
     best = min(pool, key=rank)
-    quality = ["exact", "primary", "nearest"][rank(best)[0]]
+    quality = ["same", "exact", "primary", "nearest"][rank(best)[0]]
     pool.remove(best)
     return best, quality
 
@@ -310,6 +320,35 @@ def find_departures(spirit):
         .select("rip_id").distinct())
     return (gone.join(already, "rip_id", "left_anti")
                 .orderBy(F.col("decided_at").asc_nulls_last())
+                .collect())
+
+def find_returns(spirit):
+    """Stored bottles the player later sold back: house stock again, so they go back
+    on the floor. A sold rip counts only when an earlier run logged it as a
+    departure (the bottle had been retired), the bottle is not on the floor now,
+    and it has not been returned already (log key `return:<rip_id>`). A pull
+    sold back without being stored never left the floor, so the on-floor check
+    skips it. The returned bottle is re-added from gold at today's value; pass B
+    re-weights its cells along with everything else."""
+    cfg = SPIRITS[spirit]
+    rip_col = cfg["rip_col"]
+    log = spark.table(LOG_TBL).where(F.col("spirit") == spirit).select("rip_id")
+    departed = log.where(~F.col("rip_id").startswith("return:")).distinct()
+    returned = log.where(F.col("rip_id").startswith("return:")) \
+                  .select(F.expr("substring(rip_id, 8)").alias("rip_id")).distinct()
+    on_floor = spark.table(cfg["floor"]).select(F.col("id").alias("bottle_serial"))
+    g = spark.table(cfg["gold"])
+    sold = (spark.table(RIPS_TBL)
+        .where(f"{rip_col} IS NOT NULL AND status = 'sold'")
+        .select(F.col("id").alias("rip_id"), F.col(rip_col).alias("bottle_serial"))
+        .join(departed, "rip_id", "left_semi")
+        .join(returned, "rip_id", "left_anti")
+        .join(on_floor, "bottle_serial", "left_anti"))
+    return (sold.join(g.select("bottle_serial",
+                               (F.col("sku") if "sku" in g.columns else F.lit(None).cast("string")).alias("sku"),
+                               "name", "distillery", "description", "rarity",
+                               F.col("retail_value").cast("double").alias("retail_value"), "image_url"),
+                      "bottle_serial", "left")
                 .collect())
 
 # COMMAND ----------
@@ -617,7 +656,14 @@ for spirit in TARGETS:
 
     # ---- Pass A ---------------------------------------------------------------
     new_rows, log_rows = [], []
-    quality_counts = {"exact": 0, "primary": 0, "nearest": 0, "none": 0}
+    quality_counts = {"same": 0, "exact": 0, "primary": 0, "nearest": 0, "none": 0}
+    # Departed floor ids are gold bottle_serials; their SKU lets pass A put the
+    # same Passion Spirits bottle back when another unit is in stock.
+    dep_ids = [d["departed_bottle_id"] for d in departures if d["departed_bottle_id"]]
+    g_cols = spark.table(cfg["gold"]).columns
+    dep_sku = ({r["bottle_serial"]: r["sku"] for r in spark.table(cfg["gold"])
+                .where(F.col("bottle_serial").isin(dep_ids)).select("bottle_serial", "sku").collect()}
+               if dep_ids and "sku" in g_cols else {})
     now = datetime.datetime.now()
 
     for dep in departures:
@@ -632,7 +678,7 @@ for spirit in TARGETS:
             quality_counts["none"] += 1
             continue
 
-        pick, quality = pick_replacement(float(value), pool)
+        pick, quality = pick_replacement(float(value), pool, dep_sku.get(dep["departed_bottle_id"]))
         quality_counts[quality] += 1
         if pick is None:
             log_rows.append((dep["rip_id"], spirit, dep["departed_bottle_id"], float(value),
@@ -664,6 +710,24 @@ for spirit in TARGETS:
     if quality_counts["none"]:
         print(f"  [warn] {quality_counts['none']} departures could NOT be replaced. "
               f"The floor is shrinking.")
+
+    # ---- Pass A2 · bought-back bottles go back on the floor ------------------
+    for r in find_returns(spirit):
+        if r["retail_value"] is None or not cell_set(r["retail_value"]):
+            log_rows.append((f"return:{r['rip_id']}", spirit, r["bottle_serial"], None, None, None,
+                             "returned", now, "bought back, but gold has no placeable value for it — "
+                             "not re-added; check gold"))
+            continue
+        row = {"id": r["bottle_serial"], "sku": r["sku"], "name": r["name"],
+               "distillery": r["distillery"], "description": r["description"],
+               "rarity": r["rarity"], "retail_value": int(round(r["retail_value"])),
+               "image_url": r["image_url"], "created_at": now}
+        row.update(placement_columns(r["retail_value"]))
+        new_rows.append(row)
+        log_rows.append((f"return:{r['rip_id']}", spirit, r["bottle_serial"], float(r["retail_value"]),
+                         r["bottle_serial"], float(r["retail_value"]), "returned", now,
+                         "stored bottle sold back — re-added to the floor"))
+        print(f"  Returned to the floor (bought back): {r['name']} (${r['retail_value']:,.0f})")
 
     # ---- Write pass A ---------------------------------------------------------
     if new_rows and not DRY_RUN:

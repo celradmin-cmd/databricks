@@ -83,6 +83,44 @@ resources:
               catalog: ${var.catalog}
               fail_on_alert: "true"
 
+    celr_replenish_floor:
+      name: celr-replenish-floor
+      description: >
+        Restocks the floor within about a minute of a ship / store: watches app.rips
+        (the app pushes each decision there), runs 04 (same Passion Spirits SKU first,
+        then nearest value), and syncs both floors to the app. Watches rips, not the
+        floor tables, because 04 writes the floor and would re-trigger itself.
+        celr-inventory-daily still runs 04 at 05:00 as the backstop.
+      trigger:
+        table_update:
+          table_names:
+            - ${var.catalog}.app.rips
+          condition: ANY_UPDATED
+          wait_after_last_change_seconds: 30     # batch a burst of decisions into one run
+          min_time_between_triggers_seconds: 60
+      max_concurrent_runs: 1
+      queue:
+        enabled: true                              # a trigger during a run waits, not fails
+      email_notifications:
+        on_failure: ${var.failure_emails}
+      tasks:
+        - task_key: replenish_floor
+          notebook_task:
+            notebook_path: ../04_replenish_floor.py
+            base_parameters:
+              catalog: ${var.catalog}
+              spirit: both
+              dry_run: "false"
+
+        - task_key: sync_floor_to_app
+          depends_on: [{ task_key: replenish_floor }]
+          notebook_task:
+            notebook_path: ../jobs/post_app_hooks.py
+            base_parameters:
+              app_base_url: ${var.app_base_url}
+              hooks: sync-bourbons-weighted-from-databricks,sync-agave-weighted-from-databricks
+              hooks_secret_key: ${var.hooks_secret_key}
+
     celr_margin_guard:
       name: celr-margin-guard
       description: >
