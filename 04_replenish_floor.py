@@ -116,7 +116,7 @@ SPIRITS = {
 TARGETS = list(SPIRITS) if SPIRIT_ARG == "both" else [SPIRIT_ARG]
 
 SLOT_NAMES = ["primary", "secondary", "tertiary", "quaternary", "quinary"]
-APP_SYNC_SLOTS = 5   # see 02_build_bourbon_app_floor_weighted.py — all 5 tiers are sellable now
+APP_SYNC_SLOTS = 5   # all 5 tiers are sellable now (see the README's Tier 5 notes)
 TIERS = sorted(SELLABLE_TIERS)
 BANDS = list(range(len(ODDS_CURVE)))
 
@@ -253,15 +253,15 @@ def pick_replacement(target_value, pool, want_sku=None):
 def load_reserve_pool(gold_table):
     """Never-placed, priced, placeable bottles — the stock this notebook can draw on.
 
-    `ever_placed` is the sticky ledger from `sync_collection_from_unicorn.py`:
+    `ever_placed` is the sticky never-re-use ledger in gold (set by this notebook):
     once a bottle has been on the app it is out of the pool forever, which is the
     whole point of that column."""
     g = spark.table(gold_table)
     missing = [c for c in ("ever_placed", "app_status") if c not in g.columns]
     if missing:
         raise ValueError(
-            f"{gold_table} is missing {missing}. Run sync_collection_from_unicorn.py "
-            f"Part 2 first — without the ledger this notebook cannot tell a fresh bottle "
+            f"{gold_table} is missing {missing}. Run 01_classify_and_enrich.py "
+            f"first — without the ledger this notebook cannot tell a fresh bottle "
             f"from one that has already been on the app, and would re-use stock."
         )
 
