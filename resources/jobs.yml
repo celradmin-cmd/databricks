@@ -96,8 +96,7 @@ resources:
           table_names:
             - ${var.catalog}.app.rips
           condition: ANY_UPDATED
-          wait_after_last_change_seconds: 30     # batch a burst of decisions into one run
-          min_time_between_triggers_seconds: 60
+          min_time_between_triggers_seconds: 60   # at most one run a minute; changes in between wait for the next
       max_concurrent_runs: 1
       queue:
         enabled: true                              # a trigger during a run waits, not fails
