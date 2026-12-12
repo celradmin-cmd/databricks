@@ -320,13 +320,16 @@ PROPOSAL_SCHEMA = ("proposal_id string, spirit string, created_at timestamp, exp
                    "applied_at timestamp, apply_result string")
 notify = []        # lines for the alert email
 new_proposals = []
+restock = {}       # alert_key -> (kind, spirit, tier, message); throttled with the alerts in section 6
 for spirit, tiers in plans.items():
     actionable = [p for p in tiers if p["kind"] == "reweight"]
     for p in tiers:
         if p["kind"] == "blocked" or p["capped"]:
-            notify.append(f"[{spirit} tier {p['tier']}] expected margin {pct(p['margin_now'])}, target "
-                          f"{pct(HOUSE_MARGIN_TARGET)}; re-weighting reaches {pct(p['margin_after'])} at best "
-                          f"— restock needed. {p['note']}")
+            restock[f"restock:{spirit}:{p['tier']}"] = (
+                "restock", spirit, p["tier"],
+                f"[{spirit} tier {p['tier']}] expected margin {pct(p['margin_now'])}, target "
+                f"{pct(HOUSE_MARGIN_TARGET)}; re-weighting reaches {pct(p['margin_after'])} at best "
+                f"— restock needed. {p['note']}")
     if not actionable:
         continue
     if spirit in open_props:
@@ -356,11 +359,12 @@ if new_proposals and not DRY_RUN:
 # MAGIC %md
 # MAGIC ## 6. Alerts, snapshots, and the email
 # MAGIC Realized-margin alerts never touch the odds. Expected-margin alerts are covered by
-# MAGIC the proposal above (or the "restock needed" line when the guard is blocked).
+# MAGIC the proposal above; a "restock needed" line (re-weighting can't reach the band)
+# MAGIC is an alert like the others, so it notifies once and then every 24 h.
 
 # COMMAND ----------
 
-current = {}   # alert_key -> (kind, spirit, tier, message)
+current = dict(restock)   # alert_key -> (kind, spirit, tier, message)
 for r in realized:
     if r["pulls"] >= MIN_PULLS and r["realized_margin"] is not None and r["realized_margin"] < HOUSE_MARGIN_MIN:
         beyond = r["z"] is not None and r["z"] > Z_THRESHOLD

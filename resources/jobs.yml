@@ -91,6 +91,7 @@ resources:
       schedule:
         quartz_cron_expression: "0 5 * * * ?"     # :05 past every hour
         timezone_id: America/Chicago
+        pause_status: PAUSED   # 2026-12-11: paused while bourbon tier 4 is restocked; unpause after
       max_concurrent_runs: 1
       email_notifications:
         on_failure: ${var.failure_emails}
