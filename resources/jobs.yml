@@ -72,7 +72,8 @@ resources:
             notebook_path: ../jobs/post_app_hooks.py
             base_parameters:
               app_base_url: ${var.app_base_url}
-              hooks: sync-bourbons-weighted-from-databricks,sync-agave-weighted-from-databricks
+              # sync-bottle-history: bottle facts (ABV, proof, size, unit_ids) + value history
+              hooks: sync-bourbons-weighted-from-databricks,sync-agave-weighted-from-databricks,sync-bottle-history-from-databricks
               hooks_secret_key: ${var.hooks_secret_key}
 
         - task_key: reorder_alert

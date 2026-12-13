@@ -197,8 +197,21 @@ WHERE sku IN (SELECT sku FROM {SILVER}.bottles)
 """)
 
 # The app reads only {catalog}.app.*; views keep gold the single source of truth.
-spark.sql(f"CREATE OR REPLACE VIEW {APP}.bottle_details AS "
-          f"SELECT * EXCEPT (spirit), {APP_SPIRIT_SQL} FROM {GOLD}.bottle_details")
+# unit_ids: the floor ids (`*_weighted.id`, `rips.bourbon_id` / `agave_id`) of every unit
+# 01 has laid out for the SKU. Units have their own ids (uuid5 of "<sku>:unit:<n>"), so
+# the app matches a pulled or floor bottle to these facts through this list. Read live
+# from the gold catalogs, so a unit 01 adds after this notebook still shows up.
+_unit_srcs = [t for t in (f"{GOLD}.bourbon_catalog", f"{GOLD}.agave_catalog") if spark.catalog.tableExists(t)]
+_units_sql = (" UNION ALL ".join(f"SELECT sku, bottle_serial FROM {t} WHERE sku IS NOT NULL" for t in _unit_srcs)
+              or "SELECT CAST(NULL AS STRING) AS sku, CAST(NULL AS STRING) AS bottle_serial WHERE false")
+spark.sql(f"""
+CREATE OR REPLACE VIEW {APP}.bottle_details AS
+SELECT d.* EXCEPT (spirit), {APP_SPIRIT_SQL.replace("spirit", "d.spirit", 2)},
+       coalesce(u.unit_ids, array()) AS unit_ids
+FROM {GOLD}.bottle_details d
+LEFT JOIN (SELECT sku, array_sort(collect_set(bottle_serial)) AS unit_ids
+           FROM ({_units_sql}) GROUP BY sku) u USING (sku)
+""")
 spark.sql(f"CREATE OR REPLACE VIEW {APP}.bottle_value_history AS "
           f"SELECT * EXCEPT (spirit), {APP_SPIRIT_SQL} FROM {GOLD}.bottle_value_history")
 
