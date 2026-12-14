@@ -4,7 +4,7 @@
 # environment_version = "5"
 # ///
 # MAGIC %md
-# MAGIC # 07 · Pull simulation
+# MAGIC # 06 · Pull simulation
 # MAGIC
 # MAGIC Simulates a person pulling bottles in the app, tier by tier, and writes the
 # MAGIC results to four Delta tables that `dashboards/pull_simulation.lvdash.json`
@@ -19,9 +19,12 @@
 # MAGIC
 # MAGIC ## Two sources of truth, pick one
 # MAGIC - **`live_floor`** (default) — draws from `app.bourbons_weighted` /
-# MAGIC   `app.agave_weighted` exactly the way `draw_weighted_bottle()` does in
-# MAGIC   Supabase: explode the four slot columns for the requested tier, weight by
-# MAGIC   `*_weight`. This is "like a person might in the app" literally — it reflects
+# MAGIC   `app.agave_weighted` exactly the way `draw_fresh_bottle()` does in
+# MAGIC   Supabase: explode the five slot columns for the requested tier, weight by
+# MAGIC   `*_weight`. The app's no-repeat rule (skip the player's last 9 bottles) hands
+# MAGIC   the skipped weight to the rest of the same band, so band odds — and every
+# MAGIC   number here — are unchanged by it; only which bottle shows up differs.
+# MAGIC   This is "like a person might in the app" literally — it reflects
 # MAGIC   today's real inventory, including any gap placeholders or thin cells.
 # MAGIC - **`theoretical`** — ignores inventory and samples `ODDS_CURVE` directly, with
 # MAGIC   a bottle's retail value drawn uniformly inside its band's dollar range. Use
@@ -32,7 +35,7 @@
 # MAGIC single session: a pull doesn't remove a row from the floor, a *decision*
 # MAGIC (`decideRip` → `retireBottle()`) does, and `04_replenish_floor.py` restocks
 # MAGIC behind it — so treating the floor as static across one person's 100 pulls is
-# MAGIC the same assumption `weighted_tier_catalog()`/`draw_weighted_bottle()` already make.
+# MAGIC the same assumption `weighted_tier_catalog()`/`draw_fresh_bottle()` already make.
 # MAGIC
 # MAGIC ## Why many sessions, not just one
 # MAGIC "100 pulls" is one person's night. A dashboard built from a single session
@@ -115,7 +118,7 @@ rng = random.Random(SEED)
 
 
 def live_floor_pool(spirit, tier):
-    """Mirrors `weighted_tier_catalog()` in Supabase: explode the four slot columns,
+    """Mirrors `weighted_tier_catalog()` in Supabase: explode the five slot columns,
     keep the ones placed in this tier with positive weight. Flags placeholder rows
     (`rarity = 'placeholder'`) rather than hiding them — a placeholder in the draw
     pool means a real gap in today's inventory, which is itself worth showing."""
@@ -179,7 +182,7 @@ def load_pool(spirit, tier):
     if not pool:
         raise ValueError(
             f"{SPIRITS[spirit]} has no bottles placed in tier {tier} — nothing to simulate. "
-            f"Run 02/03 (build) or 05 (replenish) first, or switch source to 'theoretical' "
+            f"Run 04_replenish_floor first, or switch source to 'theoretical' "
             f"to simulate the designed curve independent of today's inventory."
         )
     return pool
@@ -187,7 +190,7 @@ def load_pool(spirit, tier):
 # COMMAND ----------
 
 # MAGIC %md ## 2. Draw — weighted sample with replacement, same algorithm as the app
-# MAGIC `draw_weighted_bottle()` in Supabase does a cumulative-weight walk against
+# MAGIC `draw_fresh_bottle()` in Supabase does a cumulative-weight walk against
 # MAGIC `random() * total`; `random.choices` is the same algorithm, just vectorized by
 # MAGIC the standard library instead of hand-rolled SQL. Using a single `Random`
 # MAGIC instance seeded once (not reseeded per session) is what makes the whole

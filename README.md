@@ -12,12 +12,13 @@ All Things Celr databricks.
 | `01_classify_and_enrich.py` | `silver.bottles` (Passion Spirits, orderable only) → gold: lays each bottle out as up to `UNITS_PER_SKU` units, assigns tiers/bands, LLM rarity + description once per bottle. |
 | `04_replenish_floor.py` | Restocks the floor after a ship / store (same Passion Spirits SKU first, then nearest value), puts bought-back bottles back, and re-weights every cell. Runs in `celr-replenish-floor` (triggered by `app.rips`) and in the daily job. |
 | `05_inventory_reorder_alert.py` | Emails what to buy and what to pay. Daily. |
+| `06_pull_simulation.py` | By hand, not in a job: simulates sessions of pulls per tier (live floor or the designed curve) into `gold.pull_simulation_*` for the dashboard in `dashboards/`. `dry_run=true` prints the KPIs without writing. |
 | `07_margin_guard.py` | Hourly: house margin (expected from the floor, realized from `app.rips`); proposes re-weights for approval on `/admin/odds`. Never changes odds. |
 | `08_apply_odds_proposal.py` | Applies house margin changes and approved re-weights: re-weights via `04`, syncs the app. Every 15 min. |
 | `margin_guard_common.py` | Shared tables + floor-payout math for `07`/`08`. `%run` only. |
 
 Retired notebooks (Kindred / Unicorn ingestion, mock generators, the from-scratch floor
-builders `02`/`03`, the pull simulation and its dashboard) are in `archive/`, which the
+builders `02`/`03`) are in `archive/`, which the
 bundle does not deploy.
 
 ## Passion Spirits is the only source
@@ -209,9 +210,10 @@ by lookup key (`celr_tier_5_pack` / `celr_agave_tier_5_pack`); if those don't
 exist in Stripe yet, a card-funded tier-5 checkout throws `Tier 5 price not
 configured` rather than failing silently. Not something this repo can verify.
 
-## Pull simulation (archived)
+## Pull simulation
 
-`archive/06_pull_simulation.py` and `archive/dashboards/` simulate pulls tier by tier
-and build a Lakeview dashboard from the results. They are not deployed and their
-`gold.pull_simulation_*` tables were dropped (Dec 2026). To use them again, move them
-back out of `archive/`; the notes on the Lakeview JSON format are in the generator.
+`06_pull_simulation.py` simulates pulls tier by tier and writes `gold.pull_simulation_*`;
+`dashboards/` builds a Lakeview dashboard from those tables (import
+`dashboards/pull_simulation.lvdash.json`; the notes on the Lakeview JSON format are in
+the generator). It is not in any job: run it by hand. The tables were dropped in Dec 2026,
+so the first non-dry run recreates them.
