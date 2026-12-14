@@ -214,6 +214,8 @@ configured` rather than failing silently. Not something this repo can verify.
 
 `06_pull_simulation.py` simulates pulls tier by tier and writes `gold.pull_simulation_*`;
 `dashboards/` builds a Lakeview dashboard from those tables (import
-`dashboards/pull_simulation.lvdash.json`; the notes on the Lakeview JSON format are in
-the generator). It is not in any job: run it by hand. The tables were dropped in Dec 2026,
+`dashboards/pull_simulation.lvdash.json`, which reads `dev_celr`; for prod, regenerate it
+with `python3 dashboards/build_pull_simulation_dashboard.py --catalog prod_celr`. The notes
+on the Lakeview JSON format are in the generator). Dev's copy is "[dev] Pull simulation"
+in celradmin's workspace folder. It is not in any job: run it by hand. The tables were dropped in Dec 2026,
 so the first non-dry run recreates them.

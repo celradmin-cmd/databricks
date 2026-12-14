@@ -4,98 +4,98 @@
       "name": "ds_kpi",
       "displayName": "Tier KPIs",
       "queryLines": [
-        "SELECT spirit, tier, pull_price, source, n_sessions, total_pulls,\n       total_spent, total_retail_won, net_profit_loss, avg_net_dollars_per_pull,\n       100 * simulated_win_rate AS simulated_win_rate,\n       100 * target_win_rate AS target_win_rate,  -- 0-100 for t_kpi's pct columns\n       simulated_payout_multiple, target_payout_multiple,\n       avg_losses_before_win, median_losses_before_win, p90_losses_before_win,\n       max_losses_before_win, median_session_net, worst_session_net, best_session_net,\n       computed_at\nFROM prod_celr.gold.pull_simulation_tier_kpi\nORDER BY spirit, tier"
+        "SELECT spirit, tier, pull_price, source, n_sessions, total_pulls,\n       total_spent, total_retail_won, net_profit_loss, avg_net_dollars_per_pull,\n       100 * simulated_win_rate AS simulated_win_rate,\n       100 * target_win_rate AS target_win_rate,  -- 0-100 for t_kpi's pct columns\n       simulated_payout_multiple, target_payout_multiple,\n       avg_losses_before_win, median_losses_before_win, p90_losses_before_win,\n       max_losses_before_win, median_session_net, worst_session_net, best_session_net,\n       computed_at\nFROM dev_celr.gold.pull_simulation_tier_kpi\nORDER BY spirit, tier"
       ]
     },
     {
       "name": "ds_kpi_totals",
       "displayName": "Run totals",
       "queryLines": [
-        "SELECT SUM(total_pulls) AS total_pulls_simulated, SUM(n_sessions) AS total_sessions,\n       MAX(computed_at) AS last_computed, MAX(source) AS source, MAX(seed) AS seed\nFROM prod_celr.gold.pull_simulation_tier_kpi"
+        "SELECT SUM(total_pulls) AS total_pulls_simulated, SUM(n_sessions) AS total_sessions,\n       MAX(computed_at) AS last_computed, MAX(source) AS source, MAX(seed) AS seed\nFROM dev_celr.gold.pull_simulation_tier_kpi"
       ]
     },
     {
       "name": "ds_winrate_long",
       "displayName": "Win rate \u2014 simulated vs. target (long form)",
       "queryLines": [
-        "SELECT concat(spirit, ' t', tier) AS series, 'Simulated' AS metric, simulated_win_rate AS value\nFROM prod_celr.gold.pull_simulation_tier_kpi\nUNION ALL\nSELECT concat(spirit, ' t', tier), 'Target (00_celr_odds_config)', target_win_rate\nFROM prod_celr.gold.pull_simulation_tier_kpi\nORDER BY 1, 2"
+        "SELECT concat(spirit, ' t', tier) AS series, 'Simulated' AS metric, simulated_win_rate AS value\nFROM dev_celr.gold.pull_simulation_tier_kpi\nUNION ALL\nSELECT concat(spirit, ' t', tier), 'Target (00_celr_odds_config)', target_win_rate\nFROM dev_celr.gold.pull_simulation_tier_kpi\nORDER BY 1, 2"
       ]
     },
     {
       "name": "ds_streaks",
       "displayName": "Losses-before-a-win distribution",
       "queryLines": [
-        "SELECT concat(spirit, ' t', tier) AS series, losses_before_win, losses_before_win_label,\n       occurrences, pct_of_wins\nFROM prod_celr.gold.pull_simulation_streaks\nORDER BY spirit, tier, losses_before_win"
+        "SELECT concat(spirit, ' t', tier) AS series, losses_before_win, losses_before_win_label,\n       occurrences, pct_of_wins\nFROM dev_celr.gold.pull_simulation_streaks\nORDER BY spirit, tier, losses_before_win"
       ]
     },
     {
       "name": "ds_session_net",
       "displayName": "Net profit/loss per session (variance)",
       "queryLines": [
-        "SELECT concat(spirit, ' t', tier) AS series, net_profit_loss\nFROM prod_celr.gold.pull_simulation_sessions"
+        "SELECT concat(spirit, ' t', tier) AS series, net_profit_loss\nFROM dev_celr.gold.pull_simulation_sessions"
       ]
     },
     {
       "name": "ds_walk_t1",
       "displayName": "Tier 1 ($50 pull) \u2014 example session, pull by pull",
       "queryLines": [
-        "SELECT pull_number, bottle_label, retail_value, pull_price,\n       -net_dollars AS celr_profit, is_win, is_placeholder,\n       -cumulative_net AS celr_running_total, losses_before_this_pull\nFROM prod_celr.gold.pull_simulation_pulls\nWHERE spirit = 'bourbon' AND tier = 1\nORDER BY pull_number"
+        "SELECT pull_number, bottle_label, retail_value, pull_price,\n       -net_dollars AS celr_profit, is_win, is_placeholder,\n       -cumulative_net AS celr_running_total, losses_before_this_pull\nFROM dev_celr.gold.pull_simulation_pulls\nWHERE spirit = 'bourbon' AND tier = 1\nORDER BY pull_number"
       ]
     },
     {
       "name": "ds_walk_t2",
       "displayName": "Tier 2 ($100 pull) \u2014 example session, pull by pull",
       "queryLines": [
-        "SELECT pull_number, bottle_label, retail_value, pull_price,\n       -net_dollars AS celr_profit, is_win, is_placeholder,\n       -cumulative_net AS celr_running_total, losses_before_this_pull\nFROM prod_celr.gold.pull_simulation_pulls\nWHERE spirit = 'bourbon' AND tier = 2\nORDER BY pull_number"
+        "SELECT pull_number, bottle_label, retail_value, pull_price,\n       -net_dollars AS celr_profit, is_win, is_placeholder,\n       -cumulative_net AS celr_running_total, losses_before_this_pull\nFROM dev_celr.gold.pull_simulation_pulls\nWHERE spirit = 'bourbon' AND tier = 2\nORDER BY pull_number"
       ]
     },
     {
       "name": "ds_walk_t3",
       "displayName": "Tier 3 ($500 pull) \u2014 example session, pull by pull",
       "queryLines": [
-        "SELECT pull_number, bottle_label, retail_value, pull_price,\n       -net_dollars AS celr_profit, is_win, is_placeholder,\n       -cumulative_net AS celr_running_total, losses_before_this_pull\nFROM prod_celr.gold.pull_simulation_pulls\nWHERE spirit = 'bourbon' AND tier = 3\nORDER BY pull_number"
+        "SELECT pull_number, bottle_label, retail_value, pull_price,\n       -net_dollars AS celr_profit, is_win, is_placeholder,\n       -cumulative_net AS celr_running_total, losses_before_this_pull\nFROM dev_celr.gold.pull_simulation_pulls\nWHERE spirit = 'bourbon' AND tier = 3\nORDER BY pull_number"
       ]
     },
     {
       "name": "ds_walk_t4",
       "displayName": "Tier 4 ($1000 pull) \u2014 example session, pull by pull",
       "queryLines": [
-        "SELECT pull_number, bottle_label, retail_value, pull_price,\n       -net_dollars AS celr_profit, is_win, is_placeholder,\n       -cumulative_net AS celr_running_total, losses_before_this_pull\nFROM prod_celr.gold.pull_simulation_pulls\nWHERE spirit = 'bourbon' AND tier = 4\nORDER BY pull_number"
+        "SELECT pull_number, bottle_label, retail_value, pull_price,\n       -net_dollars AS celr_profit, is_win, is_placeholder,\n       -cumulative_net AS celr_running_total, losses_before_this_pull\nFROM dev_celr.gold.pull_simulation_pulls\nWHERE spirit = 'bourbon' AND tier = 4\nORDER BY pull_number"
       ]
     },
     {
       "name": "ds_walk_t5",
       "displayName": "Tier 5 ($250 pull) \u2014 example session, pull by pull",
       "queryLines": [
-        "SELECT pull_number, bottle_label, retail_value, pull_price,\n       -net_dollars AS celr_profit, is_win, is_placeholder,\n       -cumulative_net AS celr_running_total, losses_before_this_pull\nFROM prod_celr.gold.pull_simulation_pulls\nWHERE spirit = 'bourbon' AND tier = 5\nORDER BY pull_number"
+        "SELECT pull_number, bottle_label, retail_value, pull_price,\n       -net_dollars AS celr_profit, is_win, is_placeholder,\n       -cumulative_net AS celr_running_total, losses_before_this_pull\nFROM dev_celr.gold.pull_simulation_pulls\nWHERE spirit = 'bourbon' AND tier = 5\nORDER BY pull_number"
       ]
     },
     {
       "name": "ds_profit_tier",
       "displayName": "House profit by tier",
       "queryLines": [
-        "SELECT k.spirit, k.tier, concat(k.spirit, ' t', k.tier) AS series, k.pull_price,\n       k.total_pulls, k.total_spent AS revenue, k.total_retail_won AS retail_given_out,\n       k.total_retail_won / k.total_pulls AS avg_bottle_retail,\n       k.simulated_payout_multiple AS payout_multiple,\n       k.target_payout_multiple,\n       k.total_spent - k.total_retail_won AS house_profit,\n       (k.total_spent - k.total_retail_won) / k.total_spent AS house_margin,\n       100 * (k.total_spent - k.total_retail_won) / k.total_spent AS house_margin_pct,\n       (k.total_spent - k.total_retail_won) / k.total_pulls AS house_profit_per_pull,\n       -k.median_session_net AS median_session_profit,\n       -k.best_session_net AS worst_session_profit,\n       s.pct_sessions_house_lost\nFROM prod_celr.gold.pull_simulation_tier_kpi k\nLEFT JOIN (\n  SELECT spirit, tier,\n         100 * AVG(CASE WHEN net_profit_loss > 0 THEN 1.0 ELSE 0.0 END) AS pct_sessions_house_lost\n  FROM prod_celr.gold.pull_simulation_sessions GROUP BY spirit, tier\n) s ON s.spirit = k.spirit AND s.tier = k.tier\nORDER BY k.spirit, k.tier"
+        "SELECT k.spirit, k.tier, concat(k.spirit, ' t', k.tier) AS series, k.pull_price,\n       k.total_pulls, k.total_spent AS revenue, k.total_retail_won AS retail_given_out,\n       k.total_retail_won / k.total_pulls AS avg_bottle_retail,\n       k.simulated_payout_multiple AS payout_multiple,\n       k.target_payout_multiple,\n       k.total_spent - k.total_retail_won AS house_profit,\n       (k.total_spent - k.total_retail_won) / k.total_spent AS house_margin,\n       100 * (k.total_spent - k.total_retail_won) / k.total_spent AS house_margin_pct,\n       (k.total_spent - k.total_retail_won) / k.total_pulls AS house_profit_per_pull,\n       -k.median_session_net AS median_session_profit,\n       -k.best_session_net AS worst_session_profit,\n       s.pct_sessions_house_lost\nFROM dev_celr.gold.pull_simulation_tier_kpi k\nLEFT JOIN (\n  SELECT spirit, tier,\n         100 * AVG(CASE WHEN net_profit_loss > 0 THEN 1.0 ELSE 0.0 END) AS pct_sessions_house_lost\n  FROM dev_celr.gold.pull_simulation_sessions GROUP BY spirit, tier\n) s ON s.spirit = k.spirit AND s.tier = k.tier\nORDER BY k.spirit, k.tier"
       ]
     },
     {
       "name": "ds_profit_totals",
       "displayName": "House profit totals",
       "queryLines": [
-        "SELECT ROUND(SUM(total_spent), 0) AS total_revenue,\n       ROUND(SUM(total_spent - total_retail_won), 0) AS total_house_profit,\n       ROUND(100 * SUM(total_spent - total_retail_won) / SUM(total_spent), 1) AS house_margin_pct\nFROM prod_celr.gold.pull_simulation_tier_kpi"
+        "SELECT ROUND(SUM(total_spent), 0) AS total_revenue,\n       ROUND(SUM(total_spent - total_retail_won), 0) AS total_house_profit,\n       ROUND(100 * SUM(total_spent - total_retail_won) / SUM(total_spent), 1) AS house_margin_pct\nFROM dev_celr.gold.pull_simulation_tier_kpi"
       ]
     },
     {
       "name": "ds_profit_long",
       "displayName": "Revenue vs. retail given out (long form)",
       "queryLines": [
-        "SELECT concat(spirit, ' t', tier) AS series, 'Revenue (pulls sold)' AS metric, total_spent AS dollars\nFROM prod_celr.gold.pull_simulation_tier_kpi\nUNION ALL\nSELECT concat(spirit, ' t', tier), 'Paid out (buybacks + shipped bottles)', total_retail_won\nFROM prod_celr.gold.pull_simulation_tier_kpi\nORDER BY 1, 2"
+        "SELECT concat(spirit, ' t', tier) AS series, 'Revenue (pulls sold)' AS metric, total_spent AS dollars\nFROM dev_celr.gold.pull_simulation_tier_kpi\nUNION ALL\nSELECT concat(spirit, ' t', tier), 'Paid out (buybacks + shipped bottles)', total_retail_won\nFROM dev_celr.gold.pull_simulation_tier_kpi\nORDER BY 1, 2"
       ]
     },
     {
       "name": "ds_session_profit",
       "displayName": "House profit per session",
       "queryLines": [
-        "SELECT concat(spirit, ' t', tier) AS series, -net_profit_loss AS house_profit\nFROM prod_celr.gold.pull_simulation_sessions"
+        "SELECT concat(spirit, ' t', tier) AS series, -net_profit_loss AS house_profit\nFROM dev_celr.gold.pull_simulation_sessions"
       ]
     }
   ],

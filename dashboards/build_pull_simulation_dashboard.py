@@ -3,9 +3,11 @@ writes. A script rather than a hand-edited JSON blob because the walkthrough pag
 repeats the same table+chart pair once per sellable tier — easier to keep that
 in sync with TIER_PRICE by generating it than by hand-editing four copies.
 
-Run this (plain `python3 build_pull_simulation_dashboard.py`, or as a Databricks
-notebook from its folder in the repo — it has no Spark/dbutils dependency) whenever TIER_PRICE or SELLABLE_TIERS
-in `00_celr_odds_config.py` changes, then re-import the regenerated .lvdash.json.
+Run this (plain `python3 build_pull_simulation_dashboard.py [--catalog prod_celr]`,
+or as a Databricks notebook from its folder in the repo — it has no Spark/dbutils
+dependency) whenever TIER_PRICE or SELLABLE_TIERS in `00_celr_odds_config.py` changes,
+then re-import the regenerated .lvdash.json. The catalog is baked into every query;
+it defaults to dev_celr, like the notebooks, so the committed file is the dev one.
 
 Spec versions are per widget type, and getting one wrong costs you the widget:
 the import keeps the dashboard but replaces the offending widget with "Invalid
@@ -13,11 +15,11 @@ widget definition is imported." The first import of this file lost all three
 counters (emitted at v3 — counters are v2) and every table (tables are v1,
 with long-form columns; see table_column). See SPEC_VERSION.
 
-This machine's Databricks CLI profiles don't reach prod_celr, so neither the
-widget schema nor the queries can be checked from here — import the file and
-look at the canvas: every widget rendering, with data, is the only real
-confirmation.
+Import the file and look at the canvas: every widget rendering, with data, is
+the only real confirmation of the widget schema.
 """
+import argparse
+import ast
 import json
 import pathlib
 import sys
@@ -27,13 +29,23 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent if "__file__" in globals() else pathlib.Path.cwd()
 sys.path.insert(0, str(HERE.parent))
 # Reuse the real tier/price table rather than hardcoding it a second time here.
-_cfg_src = (HERE.parent / "00_celr_odds_config.py").read_text()
-_cfg_ns: dict = {}
-exec("\n".join(l for l in _cfg_src.split("\n") if not l.startswith(("# MAGIC", "# COMMAND"))), _cfg_ns)
-TIER_PRICE = _cfg_ns["TIER_PRICE"]
-SELLABLE_TIERS = sorted(_cfg_ns["SELLABLE_TIERS"])
+# Read the two literals out of the config's source instead of running it: the
+# config now reads widgets and a Spark table (the house margin), which a plain
+# python3 run doesn't have.
+def _config_literal(name):
+    tree = ast.parse((HERE.parent / "00_celr_odds_config.py").read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == name for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise KeyError(f"{name} not found in 00_celr_odds_config.py")
 
-CATALOG = "prod_celr"
+
+TIER_PRICE = _config_literal("TIER_PRICE")
+SELLABLE_TIERS = sorted(_config_literal("SELLABLE_TIERS"))
+
+_parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+_parser.add_argument("--catalog", default="dev_celr", help="Unity Catalog the queries read (dev_celr / prod_celr)")
+CATALOG = _parser.parse_known_args()[0].catalog   # known_args: a notebook run passes its own argv
 GOLD = "gold"
 PULLS_TBL = f"{CATALOG}.{GOLD}.pull_simulation_pulls"
 SESSIONS_TBL = f"{CATALOG}.{GOLD}.pull_simulation_sessions"
@@ -494,7 +506,7 @@ dashboard = {
 
 out_path = HERE / "pull_simulation.lvdash.json"
 out_path.write_text(json.dumps(dashboard, indent=2) + "\n")
-print(f"Wrote {out_path} "
+print(f"Wrote {out_path} for {CATALOG} "
       f"({len(datasets)} datasets, {len(overview_layout)} overview widgets, "
       f"{len(profits_layout)} profits widgets, "
       f"{len(walkthrough_layout)} walkthrough widgets across {len(SELLABLE_TIERS)} tiers)")
