@@ -41,6 +41,9 @@ variables:
   app_service_principal:
     description: Application id of the app's service principal (loveable-celr-sp); gets CAN_MANAGE_RUN so the app can start the apply job
     default: 801da19e-8d7a-4ef3-8c93-915034a638ed
+  app_databricks_user:
+    description: Identity of the web app's DATABRICKS_API_KEY; the jobs grant it SELECT on the app.* views they rebuild
+    default: celradmin@gmail.com
   prod_service_principal:
     description: Application id of the service principal prod jobs run as (prod only)
     default: ""

@@ -48,6 +48,7 @@ resources:
             notebook_path: ../ingestion/build_passion_spirits_silver_gold.py
             base_parameters:
               catalog: ${var.catalog}
+              app_reader: ${var.app_databricks_user}
 
         - task_key: classify_enrich
           depends_on: [{ task_key: build_silver_gold }]

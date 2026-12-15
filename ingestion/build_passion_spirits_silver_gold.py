@@ -39,6 +39,9 @@ dbutils.widgets.text("bronze_schema", "bronze")
 dbutils.widgets.text("silver_schema", "silver")
 dbutils.widgets.text("gold_schema", "gold")
 dbutils.widgets.text("app_schema", "app")
+# The identity the web app's Databricks token belongs to. It reads the app.* views
+# below; in prod the job runs as a service principal that owns them, so grant it.
+dbutils.widgets.text("app_reader", "")
 
 CATALOG = dbutils.widgets.get("catalog")
 BRONZE, SILVER, GOLD, APP = (f"{CATALOG}.{dbutils.widgets.get(k)}"
@@ -214,6 +217,12 @@ LEFT JOIN (SELECT sku, array_sort(collect_set(bottle_serial)) AS unit_ids
 """)
 spark.sql(f"CREATE OR REPLACE VIEW {APP}.bottle_value_history AS "
           f"SELECT * EXCEPT (spirit), {APP_SPIRIT_SQL} FROM {GOLD}.bottle_value_history")
+
+# The app's sync-bottle-history hook reads these views with its own token.
+_app_reader = dbutils.widgets.get("app_reader").strip()
+if _app_reader:
+    for _v in ("bottle_details", "bottle_value_history"):
+        spark.sql(f"GRANT SELECT ON TABLE {APP}.{_v} TO `{_app_reader}`")
 
 # COMMAND ----------
 
