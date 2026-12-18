@@ -218,10 +218,23 @@ LEFT JOIN (SELECT sku, array_sort(collect_set(bottle_serial)) AS unit_ids
 spark.sql(f"CREATE OR REPLACE VIEW {APP}.bottle_value_history AS "
           f"SELECT * EXCEPT (spirit), {APP_SPIRIT_SQL} FROM {GOLD}.bottle_value_history")
 
-# The app's sync-bottle-history hook reads these views with its own token.
+# Every supplier image of a product, so /admin/bottle-images can offer the distributor's other
+# photos when the chosen one shows a box or a badge.
+if spark.catalog.tableExists(f"{BRONZE}.passion_spirits_image_manifest"):
+    spark.sql(f"""
+    CREATE OR REPLACE VIEW {APP}.bottle_image_gallery AS
+    SELECT sku, spirit, s3_key, cdn_url, background, bottle_only, silhouette_symmetry,
+           is_thumbnail, gallery_position, width, height
+    FROM {BRONZE}.passion_spirits_image_manifest
+    WHERE status = 'ok' AND s3_key IS NOT NULL
+    """)
+
+# The app's sync-bottle-history hook and image tools read these views with its own token.
 _app_reader = dbutils.widgets.get("app_reader").strip()
 if _app_reader:
-    for _v in ("bottle_details", "bottle_value_history"):
+    for _v in ("bottle_details", "bottle_value_history", "bottle_image_gallery"):
+        if not spark.catalog.tableExists(f"{APP}.{_v}"):
+            continue
         spark.sql(f"GRANT SELECT ON TABLE {APP}.{_v} TO `{_app_reader}`")
 
 # COMMAND ----------
